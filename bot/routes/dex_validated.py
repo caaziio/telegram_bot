@@ -15,7 +15,7 @@ from bot.caches import (
 )
 from bot.config import debug_log
 from bot.db.connection import db_lock, get_db, get_settings
-from bot.engine.rules import token_name_pattern_for_sql
+from bot.services.text_filters import sqlite_text_filter_match
 from bot.services.cto_processor import process_single_cto_item
 from bot.services.dex_payments import discover_payment_wallet_logic
 from bot.services.dex_scanner import perform_cto_scan
@@ -446,15 +446,18 @@ def get_dex_validated_records():
             where_clauses.append("(formatted_message LIKE '%Migrated: No%' OR (COALESCE(formatted_message, '') NOT LIKE '%Migrated: Yes%' AND LOWER(COALESCE(platform, '')) NOT LIKE '%raydium%'))")
 
         if token_name_pattern and token_name_pattern.strip() not in ('', '.*'):
-            pat = token_name_pattern_for_sql(token_name_pattern)
+            # Shared matcher (same rules as the Outcomes Lab and live workflows)
             if token_name_mode == 'exclude':
-                where_clauses.append("NOT (name REGEXP ?)")
+                where_clauses.append("text_filter_match(?, COALESCE(name, '')) = 0")
             else:
-                where_clauses.append("(name REGEXP ?)")
-            params.append(pat)
+                where_clauses.append("text_filter_match(?, COALESCE(name, '')) = 1")
+            params.append(token_name_pattern)
 
         if word_filter:
-            where_clauses.append("NOT ((COALESCE(name, '') || '\n' || COALESCE(reason, '') || '\n' || COALESCE(formatted_message, '')) REGEXP ?)")
+            # Word filter searches the token's own text (name) - never the bot's message
+            # template, which contains words like "Solana", "DEX" or "pump.fun" on every row.
+            word_mode = (request.args.get('word_mode') or 'exclude').strip().lower()
+            where_clauses.append(f"text_filter_match(?, COALESCE(name, '')) = {0 if word_mode == 'exclude' else 1}")
             params.append(word_filter)
 
         append_akoueflow_indicator_filters(request.args, where_clauses, params)
@@ -471,6 +474,7 @@ def get_dex_validated_records():
             conn.create_function('regexp', 2, sqlite_regexp)
             conn.create_function('get_indicator', 2, extract_indicator_val)
             conn.create_function('get_token_metric', 3, sqlite_token_metric)
+            conn.create_function('text_filter_match', 2, sqlite_text_filter_match)
             cursor = conn.cursor()
 
             count_query = f"SELECT COUNT(*) FROM dex_validated{where_str}"

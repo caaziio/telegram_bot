@@ -1175,7 +1175,7 @@
                                 </div>
                                 <div>
                                     <label style="display: block; font-size: 0.72rem; color: var(--text-muted); margin-bottom: 3px;">Token Name / Symbol</label>
-                                    <input type="text" id="outcomes-filter-name" class="form-input" placeholder="e.g. trump, doge, pepe" oninput="onOutcomeFilterChanged()" style="width: 100%;">
+                                    <input type="text" id="outcomes-filter-name" class="form-input text-filter-input" placeholder="e.g. trump, doge, *inu" title="Comma list of whole words (pepe, doge) · &quot;pep&quot; = anywhere · pepe* / *inu = wildcard · =Pepe Coin = exact name · regex:^pepe = advanced" oninput="onOutcomeFilterChanged()" style="width: 100%;">
                                 </div>
                             </div>
                             <div style="display: grid; grid-template-columns: 110px 1fr; gap: 8px; margin-bottom: 8px;">
@@ -1187,8 +1187,8 @@
                                     </select>
                                 </div>
                                 <div>
-                                    <label style="display: block; font-size: 0.72rem; color: var(--text-muted); margin-bottom: 3px;">Word Regex / Pattern</label>
-                                    <input type="text" id="outcomes-filter-word" class="form-input" placeholder="e.g. scam|dump|presale" oninput="onOutcomeFilterChanged()" style="width: 100%;">
+                                    <label style="display: block; font-size: 0.72rem; color: var(--text-muted); margin-bottom: 3px;">Word Filter (token name / symbol)</label>
+                                    <input type="text" id="outcomes-filter-word" class="form-input text-filter-input" placeholder="e.g. scam, dump, presale" title="Comma list of whole words (pepe, doge) · &quot;pep&quot; = anywhere · pepe* / *inu = wildcard · =Pepe Coin = exact name · regex:^pepe = advanced" oninput="onOutcomeFilterChanged()" style="width: 100%;">
                                 </div>
                             </div>
                             <div>
@@ -1245,12 +1245,18 @@
                                     <input type="number" step="0.1" id="outcomes-filter-min-buy-accel" class="form-input" placeholder="e.g. 2.0 (≥ 2x)" oninput="onOutcomeFilterChanged()" style="width: 100%;">
                                 </div>
                                 <div>
-                                    <label style="display: block; font-size: 0.72rem; color: var(--text-muted); margin-bottom: 3px;">Max Sell Vol Accel (x)</label>
-                                    <input type="number" step="0.1" id="outcomes-filter-max-sell-accel" class="form-input" placeholder="e.g. 1.0 (≤ 1x)" oninput="onOutcomeFilterChanged()" style="width: 100%;">
+                                    <label style="display: block; font-size: 0.72rem; color: var(--text-muted); margin-bottom: 3px;" title="5m sell volume pace vs the 1h average (1x = same pace)">Sell Vol Accel (x)</label>
+                                    <div style="display: flex; gap: 4px;">
+                                        <input type="number" step="0.1" id="outcomes-filter-min-sell-accel" class="form-input" placeholder="Min" oninput="onOutcomeFilterChanged()" style="width: 50%;">
+                                        <input type="number" step="0.1" id="outcomes-filter-max-sell-accel" class="form-input" placeholder="Max" oninput="onOutcomeFilterChanged()" style="width: 50%;">
+                                    </div>
                                 </div>
                                 <div>
-                                    <label style="display: block; font-size: 0.72rem; color: var(--text-muted); margin-bottom: 3px;">Min Buy Press Accel (%)</label>
-                                    <input type="number" step="0.5" id="outcomes-filter-min-buy-press-accel" class="form-input" placeholder="e.g. 10 (≥ +10%)" oninput="onOutcomeFilterChanged()" style="width: 100%;">
+                                    <label style="display: block; font-size: 0.72rem; color: var(--text-muted); margin-bottom: 3px;" title="Change in buy share, 5m vs 1h (percentage points)">Buy Press Accel (%)</label>
+                                    <div style="display: flex; gap: 4px;">
+                                        <input type="number" step="0.5" id="outcomes-filter-min-buy-press-accel" class="form-input" placeholder="Min" oninput="onOutcomeFilterChanged()" style="width: 50%;">
+                                        <input type="number" step="0.5" id="outcomes-filter-max-buy-press-accel" class="form-input" placeholder="Max" oninput="onOutcomeFilterChanged()" style="width: 50%;">
+                                    </div>
                                 </div>
                                 <div>
                                     <label style="display: block; font-size: 0.72rem; color: var(--text-muted); margin-bottom: 3px;">Min Buyer/Seller Ratio</label>
@@ -1288,6 +1294,48 @@
                                     <div style="display: flex; gap: 4px;">
                                         <input type="number" step="1" min="0" id="outcomes-filter-min-dev-tokens" class="form-input" placeholder="Min" oninput="onOutcomeFilterChanged()" style="width: 50%;">
                                         <input type="number" step="1" min="0" id="outcomes-filter-max-dev-tokens" class="form-input" placeholder="Max" oninput="onOutcomeFilterChanged()" style="width: 50%;">
+                                    </div>
+                                </div>
+                                <div>
+                                    <label style="display: block; font-size: 0.72rem; color: var(--text-muted); margin-bottom: 3px;" title="USD bought in the last 5 minutes">5m Buy Volume ($)</label>
+                                    <div style="display: flex; gap: 4px;">
+                                        <input type="number" step="any" min="0" id="outcomes-filter-min-buy-vol-5m" class="form-input" placeholder="Min" oninput="onOutcomeFilterChanged()" style="width: 50%;">
+                                        <input type="number" step="any" min="0" id="outcomes-filter-max-buy-vol-5m" class="form-input" placeholder="Max" oninput="onOutcomeFilterChanged()" style="width: 50%;">
+                                    </div>
+                                </div>
+                                <div>
+                                    <label style="display: block; font-size: 0.72rem; color: var(--text-muted); margin-bottom: 3px;" title="USD sold in the last 5 minutes">5m Sell Volume ($)</label>
+                                    <div style="display: flex; gap: 4px;">
+                                        <input type="number" step="any" min="0" id="outcomes-filter-min-sell-vol-5m" class="form-input" placeholder="Min" oninput="onOutcomeFilterChanged()" style="width: 50%;">
+                                        <input type="number" step="any" min="0" id="outcomes-filter-max-sell-vol-5m" class="form-input" placeholder="Max" oninput="onOutcomeFilterChanged()" style="width: 50%;">
+                                    </div>
+                                </div>
+                                <div>
+                                    <label style="display: block; font-size: 0.72rem; color: var(--text-muted); margin-bottom: 3px;" title="USD bought in the last hour">1h Buy Volume ($)</label>
+                                    <div style="display: flex; gap: 4px;">
+                                        <input type="number" step="any" min="0" id="outcomes-filter-min-buy-vol-1h" class="form-input" placeholder="Min" oninput="onOutcomeFilterChanged()" style="width: 50%;">
+                                        <input type="number" step="any" min="0" id="outcomes-filter-max-buy-vol-1h" class="form-input" placeholder="Max" oninput="onOutcomeFilterChanged()" style="width: 50%;">
+                                    </div>
+                                </div>
+                                <div>
+                                    <label style="display: block; font-size: 0.72rem; color: var(--text-muted); margin-bottom: 3px;" title="USD sold in the last hour">1h Sell Volume ($)</label>
+                                    <div style="display: flex; gap: 4px;">
+                                        <input type="number" step="any" min="0" id="outcomes-filter-min-sell-vol-1h" class="form-input" placeholder="Min" oninput="onOutcomeFilterChanged()" style="width: 50%;">
+                                        <input type="number" step="any" min="0" id="outcomes-filter-max-sell-vol-1h" class="form-input" placeholder="Max" oninput="onOutcomeFilterChanged()" style="width: 50%;">
+                                    </div>
+                                </div>
+                                <div>
+                                    <label style="display: block; font-size: 0.72rem; color: var(--text-muted); margin-bottom: 3px;" title="Distinct buyer wallets in the last 5 minutes">5m Unique Buyers</label>
+                                    <div style="display: flex; gap: 4px;">
+                                        <input type="number" step="1" min="0" id="outcomes-filter-min-unique-buyers" class="form-input" placeholder="Min" oninput="onOutcomeFilterChanged()" style="width: 50%;">
+                                        <input type="number" step="1" min="0" id="outcomes-filter-max-unique-buyers" class="form-input" placeholder="Max" oninput="onOutcomeFilterChanged()" style="width: 50%;">
+                                    </div>
+                                </div>
+                                <div>
+                                    <label style="display: block; font-size: 0.72rem; color: var(--text-muted); margin-bottom: 3px;" title="Distinct seller wallets in the last 5 minutes">5m Unique Sellers</label>
+                                    <div style="display: flex; gap: 4px;">
+                                        <input type="number" step="1" min="0" id="outcomes-filter-min-unique-sellers" class="form-input" placeholder="Min" oninput="onOutcomeFilterChanged()" style="width: 50%;">
+                                        <input type="number" step="1" min="0" id="outcomes-filter-max-unique-sellers" class="form-input" placeholder="Max" oninput="onOutcomeFilterChanged()" style="width: 50%;">
                                     </div>
                                 </div>
                             </div>
@@ -2008,7 +2056,7 @@
                                         <option value="include">Match</option>
                                         <option value="exclude">Exclude</option>
                                     </select>
-                                    <input type="text" class="form-input" id="td-token-name-pattern" placeholder="e.g. .* or PEPE|AI" oninput="debounceTokenSearch()" style="flex: 1; padding: 6px 10px; font-size: 0.8rem;" />
+                                    <input type="text" class="form-input text-filter-input" id="td-token-name-pattern" placeholder="e.g. pepe, doge, *inu" title="Comma list of whole words (pepe, doge) · &quot;pep&quot; = anywhere · pepe* / *inu = wildcard · =Pepe Coin = exact name · regex:^pepe = advanced" oninput="debounceTokenSearch()" style="flex: 1; padding: 6px 10px; font-size: 0.8rem;" />
                                 </div>
                             </div>
 
@@ -2134,8 +2182,14 @@
 
                             <!-- Word Filter (Drop text) -->
                             <div class="form-group" style="margin-bottom: 0;">
-                                <label style="font-size: 0.78rem;">Word Regex (Drop if matched)</label>
-                                <input type="text" class="form-input" id="td-word-filter" placeholder="e.g. scam|rug" title="Case-insensitive regular expression" oninput="debounceTokenSearch()" style="padding: 6px 10px; font-size: 0.8rem;" />
+                                <label style="font-size: 0.78rem;">Word Filter (token name / symbol)</label>
+                                <div style="display: flex; gap: 6px;">
+                                    <select id="td-word-mode" onchange="loadTokenWalletData(1)" class="form-input" style="width: 85px; padding: 6px 6px; font-size: 0.78rem; -webkit-appearance: none; background: rgba(255,255,255,0.05); color: white;">
+                                        <option value="exclude">Block</option>
+                                        <option value="include">Require</option>
+                                    </select>
+                                    <input type="text" class="form-input text-filter-input" id="td-word-filter" placeholder="e.g. scam, rug, presale" title="Comma list of whole words (pepe, doge) · &quot;pep&quot; = anywhere · pepe* / *inu = wildcard · =Pepe Coin = exact name · regex:^pepe = advanced" oninput="debounceTokenSearch()" style="padding: 6px 10px; font-size: 0.8rem;" />
+                                </div>
                             </div>
                         </div>
                     </div>
@@ -2583,7 +2637,7 @@
                                         <option value="include">Match</option>
                                         <option value="exclude">Exclude</option>
                                     </select>
-                                    <input type="text" class="form-input" id="dvd-token-name-pattern" placeholder="e.g. .* or PEPE|AI" oninput="debounceDexValidatedDataSearch()" style="flex: 1; padding: 6px 10px; font-size: 0.8rem;" />
+                                    <input type="text" class="form-input text-filter-input" id="dvd-token-name-pattern" placeholder="e.g. pepe, doge, *inu" title="Comma list of whole words (pepe, doge) · &quot;pep&quot; = anywhere · pepe* / *inu = wildcard · =Pepe Coin = exact name · regex:^pepe = advanced" oninput="debounceDexValidatedDataSearch()" style="flex: 1; padding: 6px 10px; font-size: 0.8rem;" />
                                 </div>
                             </div>
 
@@ -2690,8 +2744,14 @@
                             </div>
 
                             <div class="form-group" style="margin-bottom: 0;">
-                                <label style="font-size: 0.78rem;">Word Regex (Drop if matched)</label>
-                                <input type="text" class="form-input" id="dvd-word-filter" placeholder="e.g. scam|rug" title="Case-insensitive regular expression" oninput="debounceDexValidatedDataSearch()" style="padding: 6px 10px; font-size: 0.8rem;" />
+                                <label style="font-size: 0.78rem;">Word Filter (token name / symbol)</label>
+                                <div style="display: flex; gap: 6px;">
+                                    <select id="dvd-word-mode" onchange="loadDexValidatedTableData(1)" class="form-input" style="width: 85px; padding: 6px 6px; font-size: 0.78rem; -webkit-appearance: none; background: rgba(255,255,255,0.05); color: white;">
+                                        <option value="exclude">Block</option>
+                                        <option value="include">Require</option>
+                                    </select>
+                                    <input type="text" class="form-input text-filter-input" id="dvd-word-filter" placeholder="e.g. scam, rug, presale" title="Comma list of whole words (pepe, doge) · &quot;pep&quot; = anywhere · pepe* / *inu = wildcard · =Pepe Coin = exact name · regex:^pepe = advanced" oninput="debounceDexValidatedDataSearch()" style="padding: 6px 10px; font-size: 0.8rem;" />
+                                </div>
                             </div>
                         </div>
                     </div>
@@ -3085,6 +3145,30 @@
                                     <button type="button" class="btn-rule-cat" onclick="addRule('indicator', 'dev_prior_tokens')">
                                         <span class="btn-rule-cat__title">Dev Prior Tokens</span>
                                         <span class="btn-rule-cat__desc">Tokens the creator launched before</span>
+                                    </button>
+                                    <button type="button" class="btn-rule-cat" onclick="addRule('indicator', 'volume_buy_5m_usd')">
+                                        <span class="btn-rule-cat__title">5m Buy Volume $</span>
+                                        <span class="btn-rule-cat__desc">USD bought in the last 5 minutes</span>
+                                    </button>
+                                    <button type="button" class="btn-rule-cat" onclick="addRule('indicator', 'volume_sell_5m_usd')">
+                                        <span class="btn-rule-cat__title">5m Sell Volume $</span>
+                                        <span class="btn-rule-cat__desc">USD sold in the last 5 minutes</span>
+                                    </button>
+                                    <button type="button" class="btn-rule-cat" onclick="addRule('indicator', 'volume_buy_1h_usd')">
+                                        <span class="btn-rule-cat__title">1h Buy Volume $</span>
+                                        <span class="btn-rule-cat__desc">USD bought in the last hour</span>
+                                    </button>
+                                    <button type="button" class="btn-rule-cat" onclick="addRule('indicator', 'volume_sell_1h_usd')">
+                                        <span class="btn-rule-cat__title">1h Sell Volume $</span>
+                                        <span class="btn-rule-cat__desc">USD sold in the last hour</span>
+                                    </button>
+                                    <button type="button" class="btn-rule-cat" onclick="addRule('indicator', 'unique_buyers')">
+                                        <span class="btn-rule-cat__title">5m Unique Buyers</span>
+                                        <span class="btn-rule-cat__desc">Distinct buyer wallets (5 minutes)</span>
+                                    </button>
+                                    <button type="button" class="btn-rule-cat" onclick="addRule('indicator', 'unique_sellers')">
+                                        <span class="btn-rule-cat__title">5m Unique Sellers</span>
+                                        <span class="btn-rule-cat__desc">Distinct seller wallets (5 minutes)</span>
                                     </button>
                                 </div>
 

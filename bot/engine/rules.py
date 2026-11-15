@@ -5,6 +5,7 @@ import json
 
 from bot.config import debug_log
 from bot.db.connection import custom_row_factory, db_lock, get_db
+from bot.services.text_filters import parse_text_filter, text_filter_matches, token_own_text
 from bot.services.token_indicators import (
     INDICATOR_PRESET_LABELS,
     TOKEN_LAUNCH_METRIC_KEYS,
@@ -344,7 +345,8 @@ def process_message_logic(text, rules, context=None):
 
                 val = None
                 if indicator_key in TOKEN_LAUNCH_METRIC_KEYS:
-                    # Bonding curve % / dev prior tokens: metrics first, then message text
+                    # Bonding curve %, dev prior tokens, 5m/1h buy & sell volume,
+                    # 5m unique buyers/sellers: metrics first, then message text
                     stored = indicators.get(indicator_key) if isinstance(indicators, dict) else None
                     val = stored if stored is not None else compute_token_launch_metric(
                         context.get('metrics_data') or {}, text, indicator_key)
@@ -369,11 +371,15 @@ def process_message_logic(text, rules, context=None):
                         if m:
                             val = float(m.group(1))
                     elif indicator_key == 'buy_vol_accel':
-                        m = re.search(r'Vol Accel:\s*Buy\s*(\d+(?:\.\d+)?)x', text, re.IGNORECASE)
+                        # "3. Buy Vol Accel: 2.0x" (legacy: "Vol Accel: Buy 2.0x")
+                        m = (re.search(r'Buy Vol Accel:\s*(\d+(?:\.\d+)?)x', text, re.IGNORECASE)
+                             or re.search(r'Vol Accel:\s*Buy\s*(\d+(?:\.\d+)?)x', text, re.IGNORECASE))
                         if m:
                             val = float(m.group(1))
                     elif indicator_key == 'sell_vol_accel':
-                        m = re.search(r'Vol Accel:.*?Sell\s*(\d+(?:\.\d+)?)x', text, re.IGNORECASE)
+                        # "4. Sell Vol Accel: 1.0x" (legacy: "Vol Accel: ... Sell 1.0x")
+                        m = (re.search(r'Sell Vol Accel:\s*(\d+(?:\.\d+)?)x', text, re.IGNORECASE)
+                             or re.search(r'Vol Accel:.*?Sell\s*(\d+(?:\.\d+)?)x', text, re.IGNORECASE))
                         if m:
                             val = float(m.group(1))
                     elif indicator_key == 'net_buy_to_liq':
@@ -401,7 +407,14 @@ def process_message_logic(text, rules, context=None):
                         if m:
                             val = float(m.group(1))
 
-                label = indicator_key.replace('_', ' ').title()
+                label = {
+                    'volume_buy_5m_usd': '5m Buy Volume ($)',
+                    'volume_sell_5m_usd': '5m Sell Volume ($)',
+                    'volume_buy_1h_usd': '1h Buy Volume ($)',
+                    'volume_sell_1h_usd': '1h Sell Volume ($)',
+                    'unique_buyers': '5m Unique Buyers',
+                    'unique_sellers': '5m Unique Sellers',
+                }.get(indicator_key) or indicator_key.replace('_', ' ').title()
                 if val is None:
                     if min_val != float('-inf') or max_val != float('inf'):
                         debug_log(f"      [INDICATOR] DROPPING: {indicator_key} is unavailable or unsellable")
@@ -486,46 +499,10 @@ def process_message_logic(text, rules, context=None):
                     else:
                         token_name = ""
 
-            structured_filter = None
-            filter_prefix = 'token_name_filter:'
-            if pattern.startswith(filter_prefix):
-                try:
-                    structured_filter = json.loads(pattern[len(filter_prefix):])
-                except (TypeError, ValueError, json.JSONDecodeError):
-                    structured_filter = {'exact': [], 'contains': []}
-
-            if structured_filter is not None:
-                normalized_name = token_name.casefold().strip()
-                exact_names = []
-                for value in structured_filter.get('exact', []):
-                    entry = str(value)
-                    if len(entry) >= 2 and entry[0] == entry[-1] == '"':
-                        entry = entry[1:-1]
-                    else:
-                        entry = entry.strip()
-                    if entry:
-                        exact_names.append(entry.casefold())
-
-                contained_entries = []
-                for value in structured_filter.get('contains', []):
-                    entry = str(value)
-                    is_quoted = len(entry) >= 2 and entry[0] == entry[-1] == '"'
-                    literal = entry[1:-1] if is_quoted else entry.strip()
-                    if literal:
-                        contained_entries.append((literal.casefold(), is_quoted))
-
-                contains_match = any(
-                    literal in normalized_name if is_quoted
-                    else re.search(rf'(?<!\w){re.escape(literal)}(?!\w)', normalized_name, re.IGNORECASE) is not None
-                    for literal, is_quoted in contained_entries
-                )
-                is_matched = normalized_name in exact_names or contains_match
-                filter_description = f"{len(exact_names)} exact / {len(contained_entries)} contains"
-            else:
-                # Backward compatibility for workflows saved with the old regex input.
-                pattern = pattern or '.*'
-                is_matched = regex_matches(token_name, pattern)
-                filter_description = pattern
+            # Shared matcher (identical to the data tables and the Outcomes Lab)
+            name_filter = parse_text_filter(pattern)
+            is_matched = text_filter_matches(name_filter, token_name)
+            filter_description = name_filter.describe()
 
             debug_log(f"      [TOKEN NAME] token_name='{token_name}', filter='{filter_description}', mode='{mode}'")
 
@@ -547,7 +524,14 @@ def process_message_logic(text, rules, context=None):
             search = (rule.get('search_text') or '').strip()
             mode = (rule.get('replace_text') or 'include').strip().lower()
             if search:
-                is_matched = regex_matches(text, search)
+                # Bot-generated DEX signals: search only the token's own text, never the
+                # message template (which always contains words like "Solana" or "DEX").
+                # Messages copied from Telegram channels: search the full message.
+                if context.get('signal_source'):
+                    corpus = token_own_text(context.get('token_name') or context.get('project_name'))
+                else:
+                    corpus = text
+                is_matched = text_filter_matches(search, corpus)
                 if mode == 'exclude':
                     if is_matched:
                         debug_log(f"      [WORD FILTER] DROPPING: Regex matched: '{search}'")

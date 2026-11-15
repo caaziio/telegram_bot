@@ -308,11 +308,29 @@ def hydrate_wallet_payments_indicators():
 # history. Values come from metrics_data when the token was enriched, and fall
 # back to the stored Telegram message text so older records stay filterable.
 # ---------------------------------------------------------------------------
-TOKEN_LAUNCH_METRIC_KEYS = ('bonding_curve_pct', 'dev_prior_tokens')
+# Raw order-flow metrics shown in the "SECURITY & ON-CHAIN METRICS" block of the
+# Telegram signal (5m/1h buy & sell volume in USD, 5m unique buyers / sellers).
+TOKEN_FLOW_METRIC_KEYS = (
+    'volume_buy_5m_usd', 'volume_sell_5m_usd',
+    'volume_buy_1h_usd', 'volume_sell_1h_usd',
+    'unique_buyers', 'unique_sellers',
+)
+TOKEN_LAUNCH_METRIC_KEYS = ('bonding_curve_pct', 'dev_prior_tokens') + TOKEN_FLOW_METRIC_KEYS
 
 _MIGRATED_YES_RE = re.compile(r'Migrated:\s*Yes', re.IGNORECASE)
 _BONDING_CURVE_RE = re.compile(r'Bonding Curve:\s*(\d+(?:\.\d+)?)%', re.IGNORECASE)
 _DEV_PRIOR_RE = re.compile(r'\((\d+)\s+prior tokens\)', re.IGNORECASE)
+_USD_AMOUNT = r'\$?([\d,]+(?:\.\d+)?)\s*([KMB]?)'
+_BUY_SELL_RE = {
+    '5m': re.compile(rf'5m Buy/Sell:\s*{_USD_AMOUNT}\s*/\s*{_USD_AMOUNT}', re.IGNORECASE),
+    '1h': re.compile(rf'1h Buy/Sell:\s*{_USD_AMOUNT}\s*/\s*{_USD_AMOUNT}', re.IGNORECASE),
+}
+_TRADERS_RE = re.compile(r'5m Traders:\s*([\d,]+)\s*Buyers\s*/\s*([\d,]+)\s*Sellers', re.IGNORECASE)
+_SUFFIX_MULT = {'K': 1_000, 'M': 1_000_000, 'B': 1_000_000_000}
+
+
+def _usd_from_match(num, suffix):
+    return float(num.replace(',', '')) * _SUFFIX_MULT.get((suffix or '').upper(), 1)
 
 
 def _as_metrics_dict(metrics_data_raw):
@@ -390,12 +408,50 @@ def compute_dev_prior_tokens(metrics_data_raw=None, formatted_message=None):
     return None
 
 
+def compute_flow_metric(metrics_data_raw=None, formatted_message=None, key=None):
+    """5m/1h buy & sell volume (USD) or 5m unique buyers/sellers, or None if unknown.
+
+    Reads metrics_data first, then falls back to the Telegram message lines
+    "5m Buy/Sell: $X / $Y", "1h Buy/Sell: ..." and "5m Traders: N Buyers / M Sellers".
+    """
+    key = str(key or '').strip().lower()
+    if key not in TOKEN_FLOW_METRIC_KEYS:
+        return None
+    data = _as_metrics_dict(metrics_data_raw)
+    stored = data.get(key)
+    if stored is None and isinstance(data.get('indicators'), dict):
+        stored = data['indicators'].get(key)
+    if stored is not None:
+        try:
+            return float(stored)
+        except (TypeError, ValueError):
+            pass
+
+    if not formatted_message:
+        return None
+    text = str(formatted_message)
+    if key in ('unique_buyers', 'unique_sellers'):
+        m = _TRADERS_RE.search(text)
+        if m:
+            return float(m.group(1 if key == 'unique_buyers' else 2).replace(',', ''))
+        return None
+    window = '5m' if key.endswith('_5m_usd') else '1h'
+    m = _BUY_SELL_RE[window].search(text)
+    if m:
+        if key.startswith('volume_buy_'):
+            return _usd_from_match(m.group(1), m.group(2))
+        return _usd_from_match(m.group(3), m.group(4))
+    return None
+
+
 def compute_token_launch_metric(metrics_data_raw, formatted_message, key, migration_status=None):
     key = str(key or '').strip().lower()
     if key == 'bonding_curve_pct':
         return compute_bonding_curve_pct(metrics_data_raw, formatted_message, migration_status)
     if key == 'dev_prior_tokens':
         return compute_dev_prior_tokens(metrics_data_raw, formatted_message)
+    if key in TOKEN_FLOW_METRIC_KEYS:
+        return compute_flow_metric(metrics_data_raw, formatted_message, key)
     return None
 
 

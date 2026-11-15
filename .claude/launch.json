@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "web-only (no Telegram)",
+      "runtimeExecutable": "python3",
+      "runtimeArgs": ["-c", "import main; main.app.run(host='127.0.0.1', port=5099, use_reloader=False, threaded=True)"],
+      "port": 5099
+    }
+  ]
+}

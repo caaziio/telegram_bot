@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import time
 
 from bot.config import debug_log
+from bot.services.text_filters import text_filter_matches, token_own_text
 from bot.db.connection import db_lock, get_db, supabase_client
 from bot.services.token_indicators import (
     indicator_preset_passes,
@@ -142,48 +143,19 @@ def token_matches_workflow_rules(token, rules):
                     return False
 
         elif rtype == 'token_name':
-            pattern = (stext or '').strip()
+            # Shared matcher: identical to the data tables and live workflow rules
             mode = (rtext or 'include').strip().lower()
-            structured_filter = None
-            if pattern.startswith('token_name_filter:'):
-                try:
-                    structured_filter = json.loads(pattern[len('token_name_filter:'):])
-                except Exception:
-                    structured_filter = {'exact': [], 'contains': []}
-
-            if structured_filter is not None:
-                norm_name = name.casefold().strip()
-                exacts = [str(x).strip('"').casefold() for x in structured_filter.get('exact', []) if str(x).strip('"')]
-                contains = [(str(x).strip('"').casefold(), str(x).startswith('"') and str(x).endswith('"')) for x in structured_filter.get('contains', []) if str(x).strip('"')]
-                c_match = any(lit in norm_name if q else bool(re.search(rf'(?<!\w){re.escape(lit)}(?!\w)', norm_name, re.IGNORECASE)) for lit, q in contains)
-                is_match = (norm_name in exacts) or c_match
-            else:
-                terms = [re.escape(t.strip()) for t in re.split(r'[,|]+', pattern) if t.strip()]
-                if terms:
-                    combined_regex = r'(?:' + '|'.join(terms) + r')'
-                    is_match = bool(re.search(combined_regex, name, re.IGNORECASE))
-                else:
-                    is_match = True
-
+            is_match = text_filter_matches(stext or '', name)
             if mode == 'exclude' and is_match and name:
                 return False
             if mode != 'exclude' and not is_match:
                 return False
 
         elif rtype == 'filter':
-            # Word / Regex message filter
-            mode = (rtext or 'include').strip().lower()
-            corpus = f"{name} {token.get('symbol', '')} {token.get('ca', '')} {token.get('formatted_message', '')}".lower()
+            # Word filter on the token's own text (name + symbol), never the bot's message template
             if stext and str(stext).strip():
-                terms = [t.strip() for t in re.split(r'[,|]+', str(stext).strip()) if t.strip()]
-                if terms:
-                    escaped_terms = [re.escape(t) for t in terms]
-                    try:
-                        m = bool(re.search(r'(?:' + '|'.join(escaped_terms) + r')', corpus, re.IGNORECASE))
-                    except re.error:
-                        m = any(t.lower() in corpus for t in terms)
-                else:
-                    m = True
+                mode = (rtext or 'include').strip().lower()
+                m = text_filter_matches(stext, token_own_text(name, token.get('symbol')))
                 if mode == 'exclude' and m:
                     return False
                 if mode != 'exclude' and not m:

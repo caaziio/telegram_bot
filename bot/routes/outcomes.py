@@ -324,6 +324,12 @@ def build_rules_from_custom_filters(custom_filters):
         ('round_trip_cost', 'min_round_trip', 'max_round_trip'),
         ('bonding_curve_pct', 'min_bonding_curve', 'max_bonding_curve'),
         ('dev_prior_tokens', 'min_dev_tokens', 'max_dev_tokens'),
+        ('volume_buy_5m_usd', 'min_buy_vol_5m', 'max_buy_vol_5m'),
+        ('volume_sell_5m_usd', 'min_sell_vol_5m', 'max_sell_vol_5m'),
+        ('volume_buy_1h_usd', 'min_buy_vol_1h', 'max_buy_vol_1h'),
+        ('volume_sell_1h_usd', 'min_sell_vol_1h', 'max_sell_vol_1h'),
+        ('unique_buyers', 'min_unique_buyers', 'max_unique_buyers'),
+        ('unique_sellers', 'min_unique_sellers', 'max_unique_sellers'),
     ]
     for ikey, min_k, max_k in indicator_specs:
         imin = safe_float_filter(custom_filters.get(min_k))
@@ -479,8 +485,18 @@ def simulate_outcomes():
         best_token = matched_sorted[0] if matched_sorted else {}
         best_token_peak = max(float(best_token.get('peak_mult_4h') or 1.0), float(best_token.get('peak_mult_1h') or 1.0)) if best_token else 1.0
 
+        # Per-token rows are only needed for the visible table (top N) and the CSV export
+        # (all, requested with all_tokens=true). Stats above always use every match.
+        if req_data.get('all_tokens'):
+            token_rows = matched_sorted
+        else:
+            try:
+                token_limit = max(50, min(int(req_data.get('token_limit') or 1000), 5000))
+            except (TypeError, ValueError):
+                token_limit = 1000
+            token_rows = matched_sorted[:token_limit]
         tokens_data = []
-        for t in matched_sorted:
+        for t in token_rows:
             ca = t.get('ca') or ''
             ev_ts = t.get('event_ts') or t.get('timestamp') or t.get('created_at') or t.get('fetched_at')
             if isinstance(ev_ts, (int, float)) and ev_ts > 1000000000000:
@@ -504,7 +520,9 @@ def simulate_outcomes():
                 'age': t.get('age') or '',
                 'liquidity_usd': t.get('liquidity_usd'),
                 'volume_24h': t.get('volume_24h'),
-                'signal_type': t.get('signal_type') or 'dex',
+                # DEX Paid candidates carry their (very long) workflow reason in signal_type;
+                # never send that per token - it made responses ~40 MB for all-time queries.
+                'signal_type': 'dex_paid' if str(t.get('source_system') or '').lower() == 'paid' else (t.get('signal_type') or 'dex'),
                 'source_system': t.get('source_system') or 'validated',
                 'peak_mult_1h': round(float(t.get('peak_mult_1h') or 1.0), 2),
                 'peak_mult_4h': round(float(t.get('peak_mult_4h') or t.get('peak_mult_1h') or 1.0), 2),
@@ -516,6 +534,18 @@ def simulate_outcomes():
                 'event_date': date_str,
                 'timestamp': t.get('timestamp') or ev_ts,
                 'created_at': t.get('created_at'),
+                # Full raw outcome / market fields (used by the CSV export). Unlike the
+                # display fields above, these stay None when a window is not scanned yet.
+                'peak_mult_1h_raw': t.get('peak_mult_1h'),
+                'peak_mult_4h_raw': t.get('peak_mult_4h'),
+                **{k: t.get(k) for k in (
+                    'max_mc_1h', 'min_mc_1h', 'min_dd_1h_pct', 'pre_peak_low_mc_1h',
+                    'max_mc_4h', 'min_mc_4h', 'min_dd_4h_pct', 'pre_peak_low_mc_4h', 'pre_peak_dd_4h_pct', 'path_4h',
+                    'perf_5m', 'perf_1h', 'perf_6h', 'perf_24h',
+                    'volume_5m', 'volume_1h', 'volume_6h',
+                    'migration_age', 'migration_status', 'status', 'amount', 'tracked_address',
+                )},
+                'reason': (str(t.get('reason'))[:240] if t.get('reason') else None),
                 'indicators': {
                     'net_buy_pressure': get_token_indicator_value(t, 'net_buy_pressure'),
                     'buy_dominance_pct': get_token_indicator_value(t, 'buy_dominance_pct'),
@@ -530,6 +560,12 @@ def simulate_outcomes():
                     'round_trip_cost': get_token_indicator_value(t, 'round_trip_cost'),
                     'bonding_curve_pct': get_token_indicator_value(t, 'bonding_curve_pct'),
                     'dev_prior_tokens': get_token_indicator_value(t, 'dev_prior_tokens'),
+                    'volume_buy_5m_usd': get_token_indicator_value(t, 'volume_buy_5m_usd'),
+                    'volume_sell_5m_usd': get_token_indicator_value(t, 'volume_sell_5m_usd'),
+                    'volume_buy_1h_usd': get_token_indicator_value(t, 'volume_buy_1h_usd'),
+                    'volume_sell_1h_usd': get_token_indicator_value(t, 'volume_sell_1h_usd'),
+                    'unique_buyers': get_token_indicator_value(t, 'unique_buyers'),
+                    'unique_sellers': get_token_indicator_value(t, 'unique_sellers'),
                 }
             })
 
@@ -565,7 +601,9 @@ def simulate_outcomes():
                 'avg_peak_1h': baseline_avg_1h,
                 'avg_peak_4h': baseline_avg_best
             },
-            'tokens': tokens_data
+            'tokens': tokens_data,
+            'tokens_returned': len(tokens_data),
+            'tokens_truncated': len(tokens_data) < len(matched_sorted),
         })
     except Exception as e:
         import traceback

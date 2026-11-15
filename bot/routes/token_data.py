@@ -7,7 +7,7 @@ from flask import Flask, render_template, request, jsonify
 
 from bot.caches import token_metadata_cache, token_price_cache
 from bot.db.connection import db_lock, get_db
-from bot.engine.rules import token_name_pattern_for_sql
+from bot.services.text_filters import sqlite_text_filter_match
 from bot.services.query_filters import (
     append_akoueflow_indicator_filters,
     append_post_signal_outcome_filters,
@@ -283,16 +283,19 @@ def get_token_wallet_data():
 
         # Token Name pattern / regex filter
         if token_name_pattern and token_name_pattern.strip() not in ('', '.*'):
-            pat = token_name_pattern_for_sql(token_name_pattern)
+            # Shared matcher (same rules as the Outcomes Lab and live workflows)
             if token_name_mode == 'exclude':
-                where_clauses.append("NOT (token_name REGEXP ?)")
+                where_clauses.append("text_filter_match(?, COALESCE(token_name, '')) = 0")
             else:
-                where_clauses.append("(token_name REGEXP ?)")
-            params.append(pat)
+                where_clauses.append("text_filter_match(?, COALESCE(token_name, '')) = 1")
+            params.append(token_name_pattern)
 
         # Word regex filter (drops tokens when any searchable text matches)
         if word_filter:
-            where_clauses.append("NOT ((COALESCE(token_name, '') || '\n' || COALESCE(reason, '') || '\n' || COALESCE(formatted_message, '')) REGEXP ?)")
+            # Word filter searches the token's own text (name) - never the bot's message
+            # template, which contains words like "Solana", "DEX" or "pump.fun" on every row.
+            word_mode = (request.args.get('word_mode') or 'exclude').strip().lower()
+            where_clauses.append(f"text_filter_match(?, COALESCE(token_name, '')) = {0 if word_mode == 'exclude' else 1}")
             params.append(word_filter)
 
         append_akoueflow_indicator_filters(request.args, where_clauses, params)
@@ -309,6 +312,7 @@ def get_token_wallet_data():
             conn.create_function('regexp', 2, sqlite_regexp)
             conn.create_function('get_indicator', 2, extract_indicator_val)
             conn.create_function('get_token_metric', 3, sqlite_token_metric)
+            conn.create_function('text_filter_match', 2, sqlite_text_filter_match)
             cursor = conn.cursor()
 
             # Count total matching records

@@ -165,6 +165,18 @@ def append_akoueflow_indicator_filters(req_args, where_clauses, params):
         ('max_bonding_curve', 'bonding_curve_pct', '<='),
         ('min_dev_tokens', 'dev_prior_tokens', '>='),
         ('max_dev_tokens', 'dev_prior_tokens', '<='),
+        ('min_buy_vol_5m', 'volume_buy_5m_usd', '>='),
+        ('max_buy_vol_5m', 'volume_buy_5m_usd', '<='),
+        ('min_sell_vol_5m', 'volume_sell_5m_usd', '>='),
+        ('max_sell_vol_5m', 'volume_sell_5m_usd', '<='),
+        ('min_buy_vol_1h', 'volume_buy_1h_usd', '>='),
+        ('max_buy_vol_1h', 'volume_buy_1h_usd', '<='),
+        ('min_sell_vol_1h', 'volume_sell_1h_usd', '>='),
+        ('max_sell_vol_1h', 'volume_sell_1h_usd', '<='),
+        ('min_unique_buyers', 'unique_buyers', '>='),
+        ('max_unique_buyers', 'unique_buyers', '<='),
+        ('min_unique_sellers', 'unique_sellers', '>='),
+        ('max_unique_sellers', 'unique_sellers', '<='),
     )
     for arg_name, metric_key, op in launch_specs:
         raw = req_args.get(arg_name)

@@ -1556,7 +1556,13 @@ function renderRules() {
                 { key: 'holder_concentration', label: '9. Top 10 Holders (%)', minLabel: 'Min (%):', maxLabel: 'Max (%):', ph: '0' },
                 { key: 'round_trip_cost', label: '10. Round-Trip Cost (%)', minLabel: 'Min (%):', maxLabel: 'Max (%):', ph: '0' },
                 { key: 'bonding_curve_pct', label: 'Bonding Curve (%) — 100 = graduated', minLabel: 'Min (%):', maxLabel: 'Max (%):', ph: '0' },
-                { key: 'dev_prior_tokens', label: 'Dev Prior Tokens (count)', minLabel: 'Min:', maxLabel: 'Max:', ph: '0' }
+                { key: 'dev_prior_tokens', label: 'Dev Prior Tokens (count)', minLabel: 'Min:', maxLabel: 'Max:', ph: '0' },
+                { key: 'volume_buy_5m_usd', label: '5m Buy Volume ($)', minLabel: 'Min ($):', maxLabel: 'Max ($):', ph: '0' },
+                { key: 'volume_sell_5m_usd', label: '5m Sell Volume ($)', minLabel: 'Min ($):', maxLabel: 'Max ($):', ph: '0' },
+                { key: 'volume_buy_1h_usd', label: '1h Buy Volume ($)', minLabel: 'Min ($):', maxLabel: 'Max ($):', ph: '0' },
+                { key: 'volume_sell_1h_usd', label: '1h Sell Volume ($)', minLabel: 'Min ($):', maxLabel: 'Max ($):', ph: '0' },
+                { key: 'unique_buyers', label: '5m Unique Buyers (count)', minLabel: 'Min:', maxLabel: 'Max:', ph: '0' },
+                { key: 'unique_sellers', label: '5m Unique Sellers (count)', minLabel: 'Min:', maxLabel: 'Max:', ph: '0' }
             ];
             const currentInd = indOptions.find(o => o.key === indKey) || indOptions[0];
             fieldsHtml += `
@@ -3388,6 +3394,49 @@ function updateActiveFiltersCount() {
     }
 }
 
+/**
+ * Convert a saved token-name rule into the shared filter text format shown in the
+ * table / Outcomes inputs. Workflow-editor rules are stored as
+ * token_name_filter:{"exact":[...],"contains":[...]} - turn them into
+ * "=Exact Name, word, \"substring\"" instead of showing raw JSON.
+ */
+function textFilterRuleToInput(searchText) {
+    const raw = String(searchText || '').trim();
+    if (!raw || raw === '.*') return '';
+    const prefix = 'token_name_filter:';
+    if (!raw.startsWith(prefix)) return raw;
+    try {
+        const data = JSON.parse(raw.slice(prefix.length)) || {};
+        const parts = [];
+        (data.exact || []).forEach(v => { const t = String(v).replace(/^"|"$/g, '').trim(); if (t) parts.push('=' + t); });
+        (data.contains || []).forEach(v => { const t = String(v).trim(); if (t) parts.push(t); });
+        return parts.join(', ');
+    } catch (_) {
+        return '';
+    }
+}
+
+/** Mark filter inputs whose advanced regex is invalid (same detection rules as the server). */
+function validateTextFilterInput(el) {
+    if (!el) return;
+    const raw = String(el.value || '').trim();
+    let pattern = null;
+    if (/^regex:/i.test(raw)) pattern = raw.slice(6).trim();
+    else if (/[\^$\\()[\]{}+?]/.test(raw) || raw.includes('.*')) pattern = raw;
+    let error = '';
+    if (pattern) {
+        try { new RegExp(pattern, 'i'); } catch (e) { error = e.message; }
+    }
+    el.style.borderColor = error ? '#ef4444' : '';
+    el.style.boxShadow = error ? '0 0 0 1px rgba(239, 68, 68, 0.5)' : '';
+    if (!el.dataset.baseTitle) el.dataset.baseTitle = el.title || '';
+    el.title = error ? `Invalid regex: ${error}. It will be matched as plain text.` : el.dataset.baseTitle;
+}
+
+document.addEventListener('input', (e) => {
+    if (e.target && e.target.classList && e.target.classList.contains('text-filter-input')) validateTextFilterInput(e.target);
+});
+
 function applyWorkflowPresetToFilters() {
     const select = document.getElementById('td-workflow-preset');
     const wfId = select ? select.value : '';
@@ -3484,11 +3533,13 @@ function applyWorkflowPresetToFilters() {
             }
         } else if (type === 'token_name') {
             const patEl = document.getElementById('td-token-name-pattern');
-            if (patEl) patEl.value = rule.search_text || '.*';
+            if (patEl) patEl.value = textFilterRuleToInput(rule.search_text);
             if (nameModeEl) nameModeEl.value = (rule.replace_text || 'include').toLowerCase();
         } else if (type === 'filter') {
             const wfEl = document.getElementById('td-word-filter');
             if (wfEl) wfEl.value = rule.search_text || '';
+            const wmEl = document.getElementById('td-word-mode');
+            if (wmEl) wmEl.value = (rule.replace_text || 'include').toLowerCase() === 'exclude' ? 'exclude' : 'include';
         } else if (type === 'indicator' && ['bonding_curve_pct', 'dev_prior_tokens'].includes(String(rule.search_text || '').toLowerCase())) {
             const base = String(rule.search_text).toLowerCase() === 'bonding_curve_pct' ? 'bonding-curve' : 'dev-tokens';
             const minEl = document.getElementById('td-min-' + base);
@@ -3554,6 +3605,7 @@ function resetTokenFilters() {
         'td-token-name-mode': 'include',
         'td-token-name-pattern': '',
         'td-word-filter': '',
+        'td-word-mode': 'exclude',
         'td-outcome-filter': 'all',
         'td-path-filter': 'all',
         'td-min-peak-1h': '',
@@ -3659,6 +3711,128 @@ function renderTokenDataFromCache() {
     }
 }
 
+/**
+ * Build the exact API query the td table uses from the current filter inputs.
+ * Shared by the table loader and the CSV export so both always return the same rows.
+ */
+function buildTokenDataQuery(page = 1, limit = 100) {
+    const search = String(document.getElementById('td-search')?.value || '').trim();
+    const status = document.getElementById('td-status')?.value || 'all';
+    const platform = document.getElementById('td-platform')?.value || 'all';
+    const excludePlatform = document.getElementById('td-exclude-platform')?.value || 'none';
+    const timeframe = document.getElementById('td-timeframe')?.value || 'all';
+    const sortVal = document.getElementById('td-sort-by')?.value || 'id_desc';
+    const enrichedOnly = document.getElementById('td-enriched-only') ? document.getElementById('td-enriched-only').checked : true;
+    const minAmount = String(document.getElementById('td-min-amount')?.value || '').trim();
+    const maxAmount = String(document.getElementById('td-max-amount')?.value || '').trim();
+    const minMc = String(document.getElementById('td-min-mc')?.value || '').trim();
+    const maxMc = String(document.getElementById('td-max-mc')?.value || '').trim();
+    const minLiquidity = String(document.getElementById('td-min-liquidity')?.value || '').trim();
+    const maxLiquidity = String(document.getElementById('td-max-liquidity')?.value || '').trim();
+    const volumeTf = document.getElementById('td-volume-tf')?.value || '24h';
+    const minVolume = String(document.getElementById('td-min-volume')?.value || '').trim();
+    const maxVolume = String(document.getElementById('td-max-volume')?.value || '').trim();
+    const perfTf = document.getElementById('td-perf-tf')?.value || '5m';
+    const minPerf = String(document.getElementById('td-min-perf')?.value || '').trim();
+    const maxPerf = String(document.getElementById('td-max-perf')?.value || '').trim();
+    const minAge = String(document.getElementById('td-min-age')?.value || '').trim();
+    const maxAge = String(document.getElementById('td-max-age')?.value || '').trim();
+    const minMigrationAge = String(document.getElementById('td-min-migration-age')?.value || '').trim();
+    const maxMigrationAge = String(document.getElementById('td-max-migration-age')?.value || '').trim();
+    const migrated = document.getElementById('td-migrated')?.value || 'all';
+    const tokenNamePattern = String(document.getElementById('td-token-name-pattern')?.value || '').trim();
+    const tokenNameMode = document.getElementById('td-token-name-mode')?.value || 'include';
+    const wordFilter = String(document.getElementById('td-word-filter')?.value || '').trim();
+    const outcomeFilter = document.getElementById('td-outcome-filter')?.value || 'all';
+    const pathFilter = document.getElementById('td-path-filter')?.value || 'all';
+    const minPeak1h = String(document.getElementById('td-min-peak-1h')?.value || '').trim();
+    const minPeak4h = String(document.getElementById('td-min-peak-4h')?.value || '').trim();
+    const maxPreDd = String(document.getElementById('td-max-pre-dd')?.value || '').trim();
+    const indPreset = document.getElementById('td-ind-preset')?.value || 'all';
+    const minNetBuy = String(document.getElementById('td-min-net-buy')?.value || '').trim();
+    const maxNetBuy = String(document.getElementById('td-max-net-buy')?.value || '').trim();
+    const minBuyDom = String(document.getElementById('td-min-buy-dom')?.value || '').trim();
+    const minBuyAccel = String(document.getElementById('td-min-buy-accel')?.value || '').trim();
+    const minBsRatio = String(document.getElementById('td-min-bs-ratio')?.value || '').trim();
+    const minBuyLiq = String(document.getElementById('td-min-buy-liq')?.value || '').trim();
+    const maxTop10 = String(document.getElementById('td-max-holder-conc')?.value || '').trim();
+    const maxRtCost = String(document.getElementById('td-max-round-trip')?.value || '').trim();
+    const minBondingCurve = String(document.getElementById('td-min-bonding-curve')?.value || '').trim();
+    const maxBondingCurve = String(document.getElementById('td-max-bonding-curve')?.value || '').trim();
+    const minDevTokens = String(document.getElementById('td-min-dev-tokens')?.value || '').trim();
+    const maxDevTokens = String(document.getElementById('td-max-dev-tokens')?.value || '').trim();
+    const workflowId = document.getElementById('td-workflow-preset')?.value || '';
+
+    const lastIdx = sortVal.lastIndexOf('_');
+    const sortBy = lastIdx !== -1 ? sortVal.slice(0, lastIdx) : sortVal;
+    const sortOrder = lastIdx !== -1 ? sortVal.slice(lastIdx + 1) : 'desc';
+
+    const params = new URLSearchParams({
+        page: page,
+        limit: limit,
+        search: search,
+        status: status,
+        platform: platform,
+        exclude_platform: excludePlatform,
+        timeframe: timeframe,
+        sort_by: sortBy || 'id',
+        sort_order: sortOrder || 'desc',
+        enriched_only: enrichedOnly
+    });
+
+    if (timeframe === 'custom') {
+        const dateFrom = String(document.getElementById('td-date-from')?.value || '').trim();
+        const dateTo = String(document.getElementById('td-date-to')?.value || '').trim();
+        if (dateFrom) params.append('date_from', dateFrom);
+        if (dateTo) params.append('date_to', dateTo);
+    }
+
+    if (minAmount) params.append('min_amount', minAmount);
+    if (maxAmount) params.append('max_amount', maxAmount);
+    if (minMc) params.append('min_mc', minMc);
+    if (maxMc) params.append('max_mc', maxMc);
+    if (minLiquidity) params.append('min_liquidity', minLiquidity);
+    if (maxLiquidity) params.append('max_liquidity', maxLiquidity);
+    if (volumeTf) params.append('volume_tf', volumeTf);
+    if (minVolume) params.append('min_volume', minVolume);
+    if (maxVolume) params.append('max_volume', maxVolume);
+    if (perfTf) params.append('perf_tf', perfTf);
+    if (minPerf) params.append('min_perf', minPerf);
+    if (maxPerf) params.append('max_perf', maxPerf);
+    if (minAge) params.append('min_age', minAge);
+    if (maxAge) params.append('max_age', maxAge);
+    if (minMigrationAge) params.append('min_migration_age', minMigrationAge);
+    if (maxMigrationAge) params.append('max_migration_age', maxMigrationAge);
+    if (migrated && migrated !== 'all') params.append('migrated', migrated);
+    if (tokenNamePattern) params.append('token_name_pattern', tokenNamePattern);
+    if (tokenNameMode) params.append('token_name_mode', tokenNameMode);
+    if (wordFilter) {
+        params.append('word_filter', wordFilter);
+        params.append('word_mode', document.getElementById('td-word-mode')?.value || 'exclude');
+    }
+    if (outcomeFilter && outcomeFilter !== 'all') params.append('outcome_filter', outcomeFilter);
+    if (pathFilter && pathFilter !== 'all') params.append('path_filter', pathFilter);
+    if (minPeak1h) params.append('min_peak_1h', minPeak1h);
+    if (minPeak4h) params.append('min_peak_4h', minPeak4h);
+    if (maxPreDd) params.append('max_pre_dd', maxPreDd);
+    if (indPreset && indPreset !== 'all') params.append('ind_preset', indPreset);
+    if (minNetBuy) params.append('min_net_buy', minNetBuy);
+    if (maxNetBuy) params.append('max_net_buy', maxNetBuy);
+    if (minBuyDom) params.append('min_buy_dom', minBuyDom);
+    if (minBuyAccel) params.append('min_buy_accel', minBuyAccel);
+    if (minBsRatio) params.append('min_bs_ratio', minBsRatio);
+    if (minBuyLiq) params.append('min_buy_liq', minBuyLiq);
+    if (maxTop10) params.append('max_holder_conc', maxTop10);
+    if (maxRtCost) params.append('max_round_trip', maxRtCost);
+    if (minBondingCurve) params.append('min_bonding_curve', minBondingCurve);
+    if (maxBondingCurve) params.append('max_bonding_curve', maxBondingCurve);
+    if (minDevTokens) params.append('min_dev_tokens', minDevTokens);
+    if (maxDevTokens) params.append('max_dev_tokens', maxDevTokens);
+    if (workflowId) params.append('workflow_id', workflowId);
+
+    return { params, search, status, platform, timeframe, enrichedOnly, sortBy, sortOrder };
+}
+
 async function loadTokenWalletData(page = 1, showLoading = false) {
     currentTokenDataPage = page;
     const tbody = document.getElementById('token-data-tbody');
@@ -3688,120 +3862,10 @@ async function loadTokenWalletData(page = 1, showLoading = false) {
     }
 
     try {
-        const search = String(document.getElementById('td-search')?.value || '').trim();
-        const status = document.getElementById('td-status')?.value || 'all';
-        const platform = document.getElementById('td-platform')?.value || 'all';
-        const excludePlatform = document.getElementById('td-exclude-platform')?.value || 'none';
-        const timeframe = document.getElementById('td-timeframe')?.value || 'all';
-        const sortVal = document.getElementById('td-sort-by')?.value || 'id_desc';
-        const enrichedOnly = document.getElementById('td-enriched-only') ? document.getElementById('td-enriched-only').checked : true;
-        const minAmount = String(document.getElementById('td-min-amount')?.value || '').trim();
-        const maxAmount = String(document.getElementById('td-max-amount')?.value || '').trim();
-        const minMc = String(document.getElementById('td-min-mc')?.value || '').trim();
-        const maxMc = String(document.getElementById('td-max-mc')?.value || '').trim();
-        const minLiquidity = String(document.getElementById('td-min-liquidity')?.value || '').trim();
-        const maxLiquidity = String(document.getElementById('td-max-liquidity')?.value || '').trim();
-        const volumeTf = document.getElementById('td-volume-tf')?.value || '24h';
-        const minVolume = String(document.getElementById('td-min-volume')?.value || '').trim();
-        const maxVolume = String(document.getElementById('td-max-volume')?.value || '').trim();
-        const perfTf = document.getElementById('td-perf-tf')?.value || '5m';
-        const minPerf = String(document.getElementById('td-min-perf')?.value || '').trim();
-        const maxPerf = String(document.getElementById('td-max-perf')?.value || '').trim();
-        const minAge = String(document.getElementById('td-min-age')?.value || '').trim();
-        const maxAge = String(document.getElementById('td-max-age')?.value || '').trim();
-        const minMigrationAge = String(document.getElementById('td-min-migration-age')?.value || '').trim();
-        const maxMigrationAge = String(document.getElementById('td-max-migration-age')?.value || '').trim();
-        const migrated = document.getElementById('td-migrated')?.value || 'all';
-        const tokenNamePattern = String(document.getElementById('td-token-name-pattern')?.value || '').trim();
-        const tokenNameMode = document.getElementById('td-token-name-mode')?.value || 'include';
-        const wordFilter = String(document.getElementById('td-word-filter')?.value || '').trim();
-        const outcomeFilter = document.getElementById('td-outcome-filter')?.value || 'all';
-        const pathFilter = document.getElementById('td-path-filter')?.value || 'all';
-        const minPeak1h = String(document.getElementById('td-min-peak-1h')?.value || '').trim();
-        const minPeak4h = String(document.getElementById('td-min-peak-4h')?.value || '').trim();
-        const maxPreDd = String(document.getElementById('td-max-pre-dd')?.value || '').trim();
-        const indPreset = document.getElementById('td-ind-preset')?.value || 'all';
-        const minNetBuy = String(document.getElementById('td-min-net-buy')?.value || '').trim();
-        const maxNetBuy = String(document.getElementById('td-max-net-buy')?.value || '').trim();
-        const minBuyDom = String(document.getElementById('td-min-buy-dom')?.value || '').trim();
-        const minBuyAccel = String(document.getElementById('td-min-buy-accel')?.value || '').trim();
-        const minBsRatio = String(document.getElementById('td-min-bs-ratio')?.value || '').trim();
-        const minBuyLiq = String(document.getElementById('td-min-buy-liq')?.value || '').trim();
-        const maxTop10 = String(document.getElementById('td-max-holder-conc')?.value || '').trim();
-        const maxRtCost = String(document.getElementById('td-max-round-trip')?.value || '').trim();
-        const minBondingCurve = String(document.getElementById('td-min-bonding-curve')?.value || '').trim();
-        const maxBondingCurve = String(document.getElementById('td-max-bonding-curve')?.value || '').trim();
-        const minDevTokens = String(document.getElementById('td-min-dev-tokens')?.value || '').trim();
-        const maxDevTokens = String(document.getElementById('td-max-dev-tokens')?.value || '').trim();
-        const workflowId = document.getElementById('td-workflow-preset')?.value || '';
         const limit = document.getElementById('td-limit')?.value || '100';
-
-        const lastIdx = sortVal.lastIndexOf('_');
-        const sortBy = lastIdx !== -1 ? sortVal.slice(0, lastIdx) : sortVal;
-        const sortOrder = lastIdx !== -1 ? sortVal.slice(lastIdx + 1) : 'desc';
+        const { params, search, status, platform, timeframe, enrichedOnly, sortBy, sortOrder } = buildTokenDataQuery(page, limit);
         TABLE_SORT_STATE.td = { sortBy: sortBy || 'id', sortOrder: sortOrder || 'desc' };
         syncTableHeaderSortIndicators('td', sortBy || 'id', sortOrder || 'desc');
-
-        const params = new URLSearchParams({
-            page: page,
-            limit: limit,
-            search: search,
-            status: status,
-            platform: platform,
-            exclude_platform: excludePlatform,
-            timeframe: timeframe,
-            sort_by: sortBy || 'id',
-            sort_order: sortOrder || 'desc',
-            enriched_only: enrichedOnly
-        });
-
-        if (timeframe === 'custom') {
-            const dateFrom = String(document.getElementById('td-date-from')?.value || '').trim();
-            const dateTo = String(document.getElementById('td-date-to')?.value || '').trim();
-            if (dateFrom) params.append('date_from', dateFrom);
-            if (dateTo) params.append('date_to', dateTo);
-        }
-
-        if (minAmount) params.append('min_amount', minAmount);
-        if (maxAmount) params.append('max_amount', maxAmount);
-        if (minMc) params.append('min_mc', minMc);
-        if (maxMc) params.append('max_mc', maxMc);
-        if (minLiquidity) params.append('min_liquidity', minLiquidity);
-        if (maxLiquidity) params.append('max_liquidity', maxLiquidity);
-        if (volumeTf) params.append('volume_tf', volumeTf);
-        if (minVolume) params.append('min_volume', minVolume);
-        if (maxVolume) params.append('max_volume', maxVolume);
-        if (perfTf) params.append('perf_tf', perfTf);
-        if (minPerf) params.append('min_perf', minPerf);
-        if (maxPerf) params.append('max_perf', maxPerf);
-        if (minAge) params.append('min_age', minAge);
-        if (maxAge) params.append('max_age', maxAge);
-        if (minMigrationAge) params.append('min_migration_age', minMigrationAge);
-        if (maxMigrationAge) params.append('max_migration_age', maxMigrationAge);
-        if (migrated && migrated !== 'all') params.append('migrated', migrated);
-        if (tokenNamePattern) params.append('token_name_pattern', tokenNamePattern);
-        if (tokenNameMode) params.append('token_name_mode', tokenNameMode);
-        if (wordFilter) params.append('word_filter', wordFilter);
-        if (outcomeFilter && outcomeFilter !== 'all') params.append('outcome_filter', outcomeFilter);
-        if (pathFilter && pathFilter !== 'all') params.append('path_filter', pathFilter);
-        if (minPeak1h) params.append('min_peak_1h', minPeak1h);
-        if (minPeak4h) params.append('min_peak_4h', minPeak4h);
-        if (maxPreDd) params.append('max_pre_dd', maxPreDd);
-        if (indPreset && indPreset !== 'all') params.append('ind_preset', indPreset);
-        if (minNetBuy) params.append('min_net_buy', minNetBuy);
-        if (maxNetBuy) params.append('max_net_buy', maxNetBuy);
-        if (minBuyDom) params.append('min_buy_dom', minBuyDom);
-        if (minBuyAccel) params.append('min_buy_accel', minBuyAccel);
-        if (minBsRatio) params.append('min_bs_ratio', minBsRatio);
-        if (minBuyLiq) params.append('min_buy_liq', minBuyLiq);
-        if (maxTop10) params.append('max_holder_conc', maxTop10);
-        if (maxRtCost) params.append('max_round_trip', maxRtCost);
-        if (minBondingCurve) params.append('min_bonding_curve', minBondingCurve);
-        if (maxBondingCurve) params.append('max_bonding_curve', maxBondingCurve);
-        if (minDevTokens) params.append('min_dev_tokens', minDevTokens);
-        if (maxDevTokens) params.append('max_dev_tokens', maxDevTokens);
-        if (workflowId) params.append('workflow_id', workflowId);
-
         updateActiveFiltersCount();
 
         const res = await fetch(`/api/wallet/token_payments?${params.toString()}`);
@@ -4960,158 +5024,159 @@ function quickScanSender(senderAddress) {
     scanWalletHistory();
 }
 
-async function exportTokenDataCSV() {
-    try {
-        const search = String(document.getElementById('td-search')?.value || '').trim();
-        const status = document.getElementById('td-status')?.value || 'all';
-        const platform = document.getElementById('td-platform')?.value || 'all';
-        const excludePlatform = document.getElementById('td-exclude-platform')?.value || 'none';
-        const timeframe = document.getElementById('td-timeframe')?.value || 'all';
-        const sortVal = document.getElementById('td-sort-by')?.value || 'id_desc';
-        const enrichedOnly = document.getElementById('td-enriched-only') ? document.getElementById('td-enriched-only').checked : true;
-        const minAmount = String(document.getElementById('td-min-amount')?.value || '').trim();
-        const maxAmount = String(document.getElementById('td-max-amount')?.value || '').trim();
-        const minMc = String(document.getElementById('td-min-mc')?.value || '').trim();
-        const maxMc = String(document.getElementById('td-max-mc')?.value || '').trim();
-        const minLiquidity = String(document.getElementById('td-min-liquidity')?.value || '').trim();
-        const maxLiquidity = String(document.getElementById('td-max-liquidity')?.value || '').trim();
-        const volumeTf = document.getElementById('td-volume-tf')?.value || '24h';
-        const minVolume = String(document.getElementById('td-min-volume')?.value || '').trim();
-        const maxVolume = String(document.getElementById('td-max-volume')?.value || '').trim();
-        const perfTf = document.getElementById('td-perf-tf')?.value || '5m';
-        const minPerf = String(document.getElementById('td-min-perf')?.value || '').trim();
-        const maxPerf = String(document.getElementById('td-max-perf')?.value || '').trim();
-        const minAge = String(document.getElementById('td-min-age')?.value || '').trim();
-        const maxAge = String(document.getElementById('td-max-age')?.value || '').trim();
-        const minMigrationAge = String(document.getElementById('td-min-migration-age')?.value || '').trim();
-        const maxMigrationAge = String(document.getElementById('td-max-migration-age')?.value || '').trim();
-        const migrated = document.getElementById('td-migrated')?.value || 'all';
-        const tokenNamePattern = String(document.getElementById('td-token-name-pattern')?.value || '').trim();
-        const tokenNameMode = document.getElementById('td-token-name-mode')?.value || 'include';
-        const wordFilter = String(document.getElementById('td-word-filter')?.value || '').trim();
-        const workflowId = document.getElementById('td-workflow-preset')?.value || '';
+// ============================================================================
+// CSV EXPORT HELPERS - exports contain every row matching the table's filters
+// and every metric column (10 Akoueflow indicators + bonding curve + dev tokens)
+// ============================================================================
+const AKOUEFLOW_EXPORT_COLUMNS = [
+    ['net_buy_pressure', 'Net Buy Pressure ($ 5m)'],
+    ['buy_dominance_pct', 'Buy Dominance %'],
+    ['buy_pressure_accel', 'Buy Pressure Accel %'],
+    ['buy_vol_accel', 'Buy Vol Accel (x)'],
+    ['sell_vol_accel', 'Sell Vol Accel (x)'],
+    ['net_buy_to_liq', 'Net Buy / Liq %'],
+    ['vol_to_mc', 'Vol / MC (x)'],
+    ['vol_to_liq', 'Vol / Liq (x)'],
+    ['buyer_seller_ratio', 'Buyer / Seller Ratio'],
+    ['holder_concentration', 'Top 10 Holders %'],
+    ['round_trip_cost', 'Round-Trip Cost %'],
+    ['bonding_curve_pct', 'Bonding Curve %'],
+    ['dev_prior_tokens', 'Dev Prior Tokens'],
+];
 
-        const lastIdx = sortVal.lastIndexOf('_');
-        const sortBy = lastIdx !== -1 ? sortVal.slice(0, lastIdx) : sortVal;
-        const sortOrder = lastIdx !== -1 ? sortVal.slice(lastIdx + 1) : 'desc';
+function csvCell(value) {
+    if (value === null || value === undefined) return '';
+    if (typeof value === 'number') return Number.isFinite(value) ? String(value) : '';
+    const str = String(value);
+    return /[",\n\r]/.test(str) ? `"${str.replace(/"/g, '""')}"` : str;
+}
 
-        const params = new URLSearchParams({
-            page: 1,
-            limit: 1000,
-            search: search,
-            status: status,
-            platform: platform,
-            exclude_platform: excludePlatform,
-            timeframe: timeframe,
-            sort_by: sortBy || 'id',
-            sort_order: sortOrder || 'desc',
-            enriched_only: enrichedOnly
-        });
+function downloadCsv(filename, headers, rows) {
+    const lines = [headers.map(csvCell).join(',')].concat(rows.map(r => r.map(csvCell).join(',')));
+    // BOM so Excel opens UTF-8 (emoji / non-latin token names) correctly
+    const blob = new Blob(['﻿' + lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
 
-        if (timeframe === 'custom') {
-            const dateFrom = String(document.getElementById('td-date-from')?.value || '').trim();
-            const dateTo = String(document.getElementById('td-date-to')?.value || '').trim();
-            if (dateFrom) params.append('date_from', dateFrom);
-            if (dateTo) params.append('date_to', dateTo);
-        }
-
-        if (minAmount) params.append('min_amount', minAmount);
-        if (maxAmount) params.append('max_amount', maxAmount);
-        if (minMc) params.append('min_mc', minMc);
-        if (maxMc) params.append('max_mc', maxMc);
-        if (minLiquidity) params.append('min_liquidity', minLiquidity);
-        if (maxLiquidity) params.append('max_liquidity', maxLiquidity);
-        if (volumeTf) params.append('volume_tf', volumeTf);
-        if (minVolume) params.append('min_volume', minVolume);
-        if (maxVolume) params.append('max_volume', maxVolume);
-        if (perfTf) params.append('perf_tf', perfTf);
-        if (minPerf) params.append('min_perf', minPerf);
-        if (maxPerf) params.append('max_perf', maxPerf);
-        if (minAge) params.append('min_age', minAge);
-        if (maxAge) params.append('max_age', maxAge);
-        if (minMigrationAge) params.append('min_migration_age', minMigrationAge);
-        if (maxMigrationAge) params.append('max_migration_age', maxMigrationAge);
-        if (migrated && migrated !== 'all') params.append('migrated', migrated);
-        if (tokenNamePattern) params.append('token_name_pattern', tokenNamePattern);
-        if (tokenNameMode) params.append('token_name_mode', tokenNameMode);
-        if (wordFilter) params.append('word_filter', wordFilter);
-        if (workflowId) params.append('workflow_id', workflowId);
-
-        const res = await fetch(`/api/wallet/token_payments?${params.toString()}`);
+/** Fetch every page of a table endpoint for the given filter params. */
+async function fetchAllTableRows(endpoint, params, listKey, onProgress) {
+    const pageSize = 2000;
+    const all = [];
+    let page = 1;
+    let totalPages = 1;
+    do {
+        const p = new URLSearchParams(params);
+        p.set('page', page);
+        p.set('limit', pageSize);
+        const res = await fetch(`${endpoint}?${p.toString()}`, { cache: 'no-store' });
         const data = await res.json();
-        
-        if (!data.success || !data.payments || data.payments.length === 0) {
-            alert("No data available to export.");
-            return;
-        }
+        if (!data || data.success === false) throw new Error((data && data.error) || `Server returned ${res.status}`);
+        const rows = data[listKey] || [];
+        all.push(...rows);
+        totalPages = Math.max(1, parseInt(data.total_pages || 1, 10));
+        if (onProgress) onProgress(all.length, data.total || all.length);
+        if (!rows.length) break;
+        page += 1;
+    } while (page <= totalPages);
+    return all;
+}
 
-        const headers = ["ID", "Timestamp", "Token Name", "CA", "Platform", "Amount (SOL)", "Amount (USD)", "Sender", "Tracked Address", "Market Cap", "Liquidity USD", "Volume 5m", "Volume 1h", "Volume 6h", "Volume 24h", "Creation Age", "Migration Age", "5m %", "1h %", "6h %", "24h %", "1h Peak Mult", "1h Max MC", "1h Min MC", "1h Pre-Peak Low MC", "1h Pre-Peak DD %", "1h Path", "4h Peak Mult", "4h Max MC", "4h Min MC", "4h Pre-Peak Low MC", "4h Pre-Peak DD %", "4h Path", "Net Buy Pressure (5m)", "Buy Dominance %", "Buy Vol Accel", "Round Trip Cost %", "Buyer Seller Ratio", "Top 10 Conc %", "Status", "Reason", "Dex URL"];
-        const csvRows = [headers.join(",")];
+function parseMetricsData(raw) {
+    if (!raw) return {};
+    if (typeof raw === 'object') return raw;
+    try { const v = JSON.parse(raw); return (v && typeof v === 'object') ? v : {}; } catch (_) { return {}; }
+}
 
-        data.payments.forEach(p => {
-            let ind = p.metrics_data?.indicators;
-            if (!ind && p.metrics_data) {
-                ind = computeAkoueflowIndicatorsJs(p.metrics_data, p);
-            }
-            const row = [
-                p.id,
-                `"${p.created_at || ''}"`,
-                `"${(p.token_name || '').replace(/"/g, '""')}"`,
-                `"${p.ca || p.mint || ''}"`,
-                `"${p.platform || ''}"`,
-                p.amount || 0,
-                p.amount_usd || 0,
-                `"${p.sender_address || ''}"`,
-                `"${p.tracked_address || ''}"`,
-                `"${(p.market_cap || '').replace(/"/g, '""')}"`,
-                p.liquidity_usd || 0,
-                p.volume_5m || 0,
-                p.volume_1h || 0,
-                p.volume_6h || 0,
-                p.volume_24h || 0,
-                `"${(p.creation_age || p.age || '').replace(/"/g, '""')}"`,
-                `"${(p.migration_age || '').replace(/"/g, '""')}"`,
-                p.perf_5m || 0,
-                p.perf_1h || 0,
-                p.perf_6h || 0,
-                p.perf_24h || 0,
-                p.peak_mult_1h ?? '',
-                p.max_mc_1h ?? '',
-                p.min_mc_1h ?? '',
-                p.pre_peak_low_mc_1h ?? '',
-                p.pre_peak_dd_1h_pct ?? '',
-                `"${p.path_1h || ''}"`,
-                p.peak_mult_4h ?? '',
-                p.max_mc_4h ?? '',
-                p.min_mc_4h ?? '',
-                p.pre_peak_low_mc_4h ?? '',
-                p.pre_peak_dd_4h_pct ?? '',
-                `"${p.path_4h || ''}"`,
-                ind?.net_buy_pressure ?? '',
-                ind?.buy_dominance_pct ?? '',
-                ind?.buy_vol_accel ?? '',
-                ind?.round_trip_cost ?? '',
-                ind?.buyer_seller_ratio ?? '',
-                ind?.holder_concentration ?? '',
-                `"${p.status || ''}"`,
-                `"${(p.reason || '').replace(/"/g, '""')}"`,
-                `"${p.dex_url || ''}"`
-            ];
-            csvRows.push(row.join(","));
-        });
+/** Bonding curve % (100 = graduated) - same rules as the server. */
+function exportBondingCurvePct(metrics, message) {
+    const stored = metrics.bonding_curve_pct ?? metrics.indicators?.bonding_curve_pct;
+    if (stored !== null && stored !== undefined) return Number(stored);
+    const msg = String(message || '');
+    if (/Migrated:\s*Yes/i.test(msg)) return 100;
+    const bc = metrics.bonding_curve;
+    if (bc && typeof bc === 'object') {
+        if (bc.is_completed) return 100;
+        if (bc.progress_pct !== null && bc.progress_pct !== undefined) return Number(bc.progress_pct);
+    }
+    const m = msg.match(/Bonding Curve:\s*(\d+(?:\.\d+)?)%/i);
+    return m ? Number(m[1]) : null;
+}
 
-        const blob = new Blob([csvRows.join("\n")], { type: 'text/csv;charset=utf-8;' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `token_wallet_data_${new Date().toISOString().slice(0,10)}.csv`;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        URL.revokeObjectURL(url);
+/** Number of other tokens the creator launched - same rules as the server. */
+function exportDevPriorTokens(metrics, message) {
+    const stored = metrics.dev_prior_tokens ?? metrics.indicators?.dev_prior_tokens;
+    if (stored !== null && stored !== undefined) return Number(stored);
+    const hist = metrics.creator_wallet_history;
+    if (hist && hist.total_created !== null && hist.total_created !== undefined) return Number(hist.total_created);
+    const m = String(message || '').match(/\((\d+)\s+prior tokens\)/i);
+    return m ? Number(m[1]) : null;
+}
+
+/** Values for AKOUEFLOW_EXPORT_COLUMNS for one table row. */
+function akoueflowExportValues(row) {
+    const metrics = parseMetricsData(row.metrics_data);
+    let ind = (row.indicators && typeof row.indicators === 'object' && Object.keys(row.indicators).length) ? row.indicators : metrics.indicators;
+    if ((!ind || !Object.keys(ind).length) && Object.keys(metrics).length && typeof computeAkoueflowIndicatorsJs === 'function') {
+        ind = computeAkoueflowIndicatorsJs(metrics, row);
+    }
+    ind = ind || {};
+    return AKOUEFLOW_EXPORT_COLUMNS.map(([key]) => {
+        if (key === 'bonding_curve_pct') return ind.bonding_curve_pct ?? exportBondingCurvePct(metrics, row.formatted_message);
+        if (key === 'dev_prior_tokens') return ind.dev_prior_tokens ?? exportDevPriorTokens(metrics, row.formatted_message);
+        return ind[key] ?? null;
+    });
+}
+
+async function runExportWithButton(button, label, fn) {
+    const original = button ? button.innerHTML : null;
+    try {
+        if (button) { button.disabled = true; button.innerHTML = `<span>${label}</span>`; }
+        await fn(text => { if (button) button.innerHTML = `<span>${text}</span>`; });
     } catch (e) {
         alert(`Export failed: ${e.message}`);
+    } finally {
+        if (button) { button.disabled = false; button.innerHTML = original; }
     }
+}
+
+const OUTCOME_EXPORT_HEADERS = [
+    '1h Peak Mult', '1h Max MC', '1h Min MC', '1h Max DD %', '1h Pre-Peak Low MC', '1h Pre-Peak DD %', '1h Path',
+    '4h Peak Mult', '4h Max MC', '4h Min MC', '4h Max DD %', '4h Pre-Peak Low MC', '4h Pre-Peak DD %', '4h Path',
+];
+function outcomeExportValues(r) {
+    return [
+        r.peak_mult_1h_raw !== undefined ? r.peak_mult_1h_raw : r.peak_mult_1h, r.max_mc_1h, r.min_mc_1h, r.min_dd_1h_pct, r.pre_peak_low_mc_1h, r.pre_peak_dd_1h_pct, r.path_1h,
+        r.peak_mult_4h_raw !== undefined ? r.peak_mult_4h_raw : r.peak_mult_4h, r.max_mc_4h, r.min_mc_4h, r.min_dd_4h_pct, r.pre_peak_low_mc_4h, r.pre_peak_dd_4h_pct, r.path_4h,
+    ];
+}
+
+async function exportTokenDataCSV() {
+    const button = document.querySelector('button[onclick="exportTokenDataCSV()"]');
+    await runExportWithButton(button, 'Exporting...', async (progress) => {
+        const { params } = buildTokenDataQuery(1, 2000);
+        const rows = await fetchAllTableRows('/api/wallet/token_payments', params, 'payments',
+            (n, total) => progress(`Exporting ${n.toLocaleString()} / ${Number(total).toLocaleString()}`));
+        if (!rows.length) { alert('No data matches the current filters.'); return; }
+        const headers = ['ID', 'Timestamp', 'Token Name', 'CA', 'Platform', 'Amount', 'Currency', 'Amount (USD)', 'Sender', 'Tracked Address',
+            'Market Cap', 'Liquidity USD', 'Volume 5m', 'Volume 1h', 'Volume 6h', 'Volume 24h', 'Creation Age', 'Migration Age', 'Migration Status',
+            '5m %', '1h %', '6h %', '24h %', ...OUTCOME_EXPORT_HEADERS, ...AKOUEFLOW_EXPORT_COLUMNS.map(c => c[1]),
+            'Status', 'Reason / Forwarded Flow', 'Signature', 'Dex URL'];
+        const out = rows.map(p => [
+            p.id, p.timestamp ? new Date((p.timestamp > 1e12 ? p.timestamp : p.timestamp * 1000)).toISOString() : (p.created_at || ''),
+            p.token_name, p.ca || p.mint, p.platform, p.amount, p.currency || p.mint, p.amount_usd, p.sender_address, p.tracked_address,
+            p.market_cap, p.liquidity_usd, p.volume_5m, p.volume_1h, p.volume_6h, p.volume_24h, p.creation_age || p.age, p.migration_age, p.migration_status,
+            p.perf_5m, p.perf_1h, p.perf_6h, p.perf_24h, ...outcomeExportValues(p), ...akoueflowExportValues(p),
+            p.status, p.reason, p.signature, p.dex_url,
+        ]);
+        downloadCsv(`token_wallet_data_${new Date().toISOString().slice(0, 10)}.csv`, headers, out);
+    });
 }
 
 async function syncSupabaseData() {
@@ -5432,11 +5497,13 @@ function applyDexValidatedPresetToFilters() {
             }
         } else if (type === 'token_name') {
             const patEl = document.getElementById('dvd-token-name-pattern');
-            if (patEl) patEl.value = rule.search_text || '.*';
+            if (patEl) patEl.value = textFilterRuleToInput(rule.search_text);
             if (nameModeEl) nameModeEl.value = (rule.replace_text || 'include').toLowerCase();
         } else if (type === 'filter') {
             const wfEl = document.getElementById('dvd-word-filter');
             if (wfEl) wfEl.value = rule.search_text || '';
+            const wmEl = document.getElementById('dvd-word-mode');
+            if (wmEl) wmEl.value = (rule.replace_text || 'include').toLowerCase() === 'exclude' ? 'exclude' : 'include';
         } else if (type === 'indicator' && ['bonding_curve_pct', 'dev_prior_tokens'].includes(String(rule.search_text || '').toLowerCase())) {
             const base = String(rule.search_text).toLowerCase() === 'bonding_curve_pct' ? 'bonding-curve' : 'dev-tokens';
             const minEl = document.getElementById('dvd-min-' + base);
@@ -5506,6 +5573,7 @@ function resetDexValidatedDataFilters() {
         'dvd-token-name-mode': 'include',
         'dvd-token-name-pattern': '',
         'dvd-word-filter': '',
+        'dvd-word-mode': 'exclude',
         'dvd-outcome-filter': 'all',
         'dvd-path-filter': 'all',
         'dvd-min-peak-1h': '',
@@ -5657,6 +5725,124 @@ function toggleDexValidatedDataAutoRefresh() {
     }
 }
 
+/**
+ * Build the exact API query the dvd table uses from the current filter inputs.
+ * Shared by the table loader and the CSV export so both always return the same rows.
+ */
+function buildDexValidatedQuery(page = 1, limit = 100) {
+    const search = String(document.getElementById('dvd-search')?.value || '').trim();
+    const category = document.getElementById('dvd-category')?.value || 'all';
+    const status = document.getElementById('dvd-status')?.value || 'all';
+    const platform = document.getElementById('dvd-platform')?.value || 'all';
+    const excludePlatform = document.getElementById('dvd-exclude-platform')?.value || 'none';
+    const timeframe = document.getElementById('dvd-timeframe')?.value || 'all';
+    const sortVal = document.getElementById('dvd-sort-by')?.value || 'id_desc';
+    const minMc = String(document.getElementById('dvd-min-mc')?.value || '').trim();
+    const maxMc = String(document.getElementById('dvd-max-mc')?.value || '').trim();
+    const minLiquidity = String(document.getElementById('dvd-min-liquidity')?.value || '').trim();
+    const maxLiquidity = String(document.getElementById('dvd-max-liquidity')?.value || '').trim();
+    const volumeTf = document.getElementById('dvd-volume-tf')?.value || '24h';
+    const minVolume = String(document.getElementById('dvd-min-volume')?.value || '').trim();
+    const maxVolume = String(document.getElementById('dvd-max-volume')?.value || '').trim();
+    const perfTf = document.getElementById('dvd-perf-tf')?.value || '5m';
+    const minPerf = String(document.getElementById('dvd-min-perf')?.value || '').trim();
+    const maxPerf = String(document.getElementById('dvd-max-perf')?.value || '').trim();
+    const minAge = String(document.getElementById('dvd-min-age')?.value || '').trim();
+    const maxAge = String(document.getElementById('dvd-max-age')?.value || '').trim();
+    const minMigrationAge = String(document.getElementById('dvd-min-migration-age')?.value || '').trim();
+    const maxMigrationAge = String(document.getElementById('dvd-max-migration-age')?.value || '').trim();
+    const migrated = document.getElementById('dvd-migrated')?.value || 'all';
+    const tokenNamePattern = String(document.getElementById('dvd-token-name-pattern')?.value || '').trim();
+    const tokenNameMode = document.getElementById('dvd-token-name-mode')?.value || 'include';
+    const wordFilter = String(document.getElementById('dvd-word-filter')?.value || '').trim();
+    const outcomeFilter = document.getElementById('dvd-outcome-filter')?.value || 'all';
+    const pathFilter = document.getElementById('dvd-path-filter')?.value || 'all';
+    const minPeak1h = String(document.getElementById('dvd-min-peak-1h')?.value || '').trim();
+    const minPeak4h = String(document.getElementById('dvd-min-peak-4h')?.value || '').trim();
+    const maxPreDd = String(document.getElementById('dvd-max-pre-dd')?.value || '').trim();
+    const netBuyFilter = document.getElementById('dvd-net-buy-filter')?.value || 'all';
+    const indPreset = document.getElementById('dvd-ind-preset')?.value || 'all';
+    const minNetBuy = String(document.getElementById('dvd-min-net-buy')?.value || '').trim();
+    const maxNetBuy = String(document.getElementById('dvd-max-net-buy')?.value || '').trim();
+    const minBuyDom = String(document.getElementById('dvd-min-buy-dom')?.value || '').trim();
+    const minBuyAccel = String(document.getElementById('dvd-min-buy-accel')?.value || '').trim();
+    const minBsRatio = String(document.getElementById('dvd-min-bs-ratio')?.value || '').trim();
+    const minBuyLiq = String(document.getElementById('dvd-min-buy-liq')?.value || '').trim();
+    const maxHolderConc = String(document.getElementById('dvd-max-holder-conc')?.value || '').trim();
+    const maxRoundTrip = String(document.getElementById('dvd-max-round-trip')?.value || '').trim();
+    const minBondingCurve = String(document.getElementById('dvd-min-bonding-curve')?.value || '').trim();
+    const maxBondingCurve = String(document.getElementById('dvd-max-bonding-curve')?.value || '').trim();
+    const minDevTokens = String(document.getElementById('dvd-min-dev-tokens')?.value || '').trim();
+    const maxDevTokens = String(document.getElementById('dvd-max-dev-tokens')?.value || '').trim();
+
+    const lastIdx = sortVal.lastIndexOf('_');
+    const sortBy = lastIdx !== -1 ? sortVal.slice(0, lastIdx) : sortVal;
+    const sortOrder = lastIdx !== -1 ? sortVal.slice(lastIdx + 1) : 'desc';
+
+    const params = new URLSearchParams({
+        page: page,
+        limit: limit,
+        search: search,
+        category: category,
+        status: status,
+        platform: platform,
+        exclude_platform: excludePlatform,
+        timeframe: timeframe,
+        sort_by: sortBy || 'id',
+        sort_order: sortOrder || 'desc'
+    });
+
+    if (timeframe === 'custom') {
+        const dateFrom = String(document.getElementById('dvd-date-from')?.value || '').trim();
+        const dateTo = String(document.getElementById('dvd-date-to')?.value || '').trim();
+        if (dateFrom) params.append('date_from', dateFrom);
+        if (dateTo) params.append('date_to', dateTo);
+    }
+
+    if (minMc) params.append('min_mc', minMc);
+    if (maxMc) params.append('max_mc', maxMc);
+    if (minLiquidity) params.append('min_liquidity', minLiquidity);
+    if (maxLiquidity) params.append('max_liquidity', maxLiquidity);
+    if (volumeTf) params.append('volume_tf', volumeTf);
+    if (minVolume) params.append('min_volume', minVolume);
+    if (maxVolume) params.append('max_volume', maxVolume);
+    if (perfTf) params.append('perf_tf', perfTf);
+    if (minPerf) params.append('min_perf', minPerf);
+    if (maxPerf) params.append('max_perf', maxPerf);
+    if (minAge) params.append('min_age', minAge);
+    if (maxAge) params.append('max_age', maxAge);
+    if (minMigrationAge) params.append('min_migration_age', minMigrationAge);
+    if (maxMigrationAge) params.append('max_migration_age', maxMigrationAge);
+    if (migrated && migrated !== 'all') params.append('migrated', migrated);
+    if (tokenNamePattern) params.append('token_name_pattern', tokenNamePattern);
+    if (tokenNameMode) params.append('token_name_mode', tokenNameMode);
+    if (wordFilter) {
+        params.append('word_filter', wordFilter);
+        params.append('word_mode', document.getElementById('dvd-word-mode')?.value || 'exclude');
+    }
+    if (outcomeFilter && outcomeFilter !== 'all') params.append('outcome_filter', outcomeFilter);
+    if (pathFilter && pathFilter !== 'all') params.append('path_filter', pathFilter);
+    if (minPeak1h) params.append('min_peak_1h', minPeak1h);
+    if (minPeak4h) params.append('min_peak_4h', minPeak4h);
+    if (maxPreDd) params.append('max_pre_dd', maxPreDd);
+    if (netBuyFilter && netBuyFilter !== 'all') params.append('net_buy_filter', netBuyFilter);
+    if (indPreset && indPreset !== 'all') params.append('ind_preset', indPreset);
+    if (minNetBuy) params.append('min_net_buy', minNetBuy);
+    if (maxNetBuy) params.append('max_net_buy', maxNetBuy);
+    if (minBuyDom) params.append('min_buy_dom', minBuyDom);
+    if (minBuyAccel) params.append('min_buy_accel', minBuyAccel);
+    if (minBsRatio) params.append('min_bs_ratio', minBsRatio);
+    if (minBuyLiq) params.append('min_buy_liq', minBuyLiq);
+    if (maxHolderConc) params.append('max_holder_conc', maxHolderConc);
+    if (maxRoundTrip) params.append('max_round_trip', maxRoundTrip);
+    if (minBondingCurve) params.append('min_bonding_curve', minBondingCurve);
+    if (maxBondingCurve) params.append('max_bonding_curve', maxBondingCurve);
+    if (minDevTokens) params.append('min_dev_tokens', minDevTokens);
+    if (maxDevTokens) params.append('max_dev_tokens', maxDevTokens);
+
+    return { params, category, sortBy, sortOrder };
+}
+
 async function loadDexValidatedTableData(page = 1, showLoading = false) {
     currentDexValidatedDataPage = page;
     const tbody = document.getElementById('dex-validated-data-tbody');
@@ -5676,116 +5862,10 @@ async function loadDexValidatedTableData(page = 1, showLoading = false) {
     }
 
     try {
-        const search = String(document.getElementById('dvd-search')?.value || '').trim();
-        const category = document.getElementById('dvd-category')?.value || 'all';
-        const status = document.getElementById('dvd-status')?.value || 'all';
-        const platform = document.getElementById('dvd-platform')?.value || 'all';
-        const excludePlatform = document.getElementById('dvd-exclude-platform')?.value || 'none';
-        const timeframe = document.getElementById('dvd-timeframe')?.value || 'all';
-        const sortVal = document.getElementById('dvd-sort-by')?.value || 'id_desc';
-        const minMc = String(document.getElementById('dvd-min-mc')?.value || '').trim();
-        const maxMc = String(document.getElementById('dvd-max-mc')?.value || '').trim();
-        const minLiquidity = String(document.getElementById('dvd-min-liquidity')?.value || '').trim();
-        const maxLiquidity = String(document.getElementById('dvd-max-liquidity')?.value || '').trim();
-        const volumeTf = document.getElementById('dvd-volume-tf')?.value || '24h';
-        const minVolume = String(document.getElementById('dvd-min-volume')?.value || '').trim();
-        const maxVolume = String(document.getElementById('dvd-max-volume')?.value || '').trim();
-        const perfTf = document.getElementById('dvd-perf-tf')?.value || '5m';
-        const minPerf = String(document.getElementById('dvd-min-perf')?.value || '').trim();
-        const maxPerf = String(document.getElementById('dvd-max-perf')?.value || '').trim();
-        const minAge = String(document.getElementById('dvd-min-age')?.value || '').trim();
-        const maxAge = String(document.getElementById('dvd-max-age')?.value || '').trim();
-        const minMigrationAge = String(document.getElementById('dvd-min-migration-age')?.value || '').trim();
-        const maxMigrationAge = String(document.getElementById('dvd-max-migration-age')?.value || '').trim();
-        const migrated = document.getElementById('dvd-migrated')?.value || 'all';
-        const tokenNamePattern = String(document.getElementById('dvd-token-name-pattern')?.value || '').trim();
-        const tokenNameMode = document.getElementById('dvd-token-name-mode')?.value || 'include';
-        const wordFilter = String(document.getElementById('dvd-word-filter')?.value || '').trim();
-        const outcomeFilter = document.getElementById('dvd-outcome-filter')?.value || 'all';
-        const pathFilter = document.getElementById('dvd-path-filter')?.value || 'all';
-        const minPeak1h = String(document.getElementById('dvd-min-peak-1h')?.value || '').trim();
-        const minPeak4h = String(document.getElementById('dvd-min-peak-4h')?.value || '').trim();
-        const maxPreDd = String(document.getElementById('dvd-max-pre-dd')?.value || '').trim();
-        const netBuyFilter = document.getElementById('dvd-net-buy-filter')?.value || 'all';
-        const indPreset = document.getElementById('dvd-ind-preset')?.value || 'all';
-        const minNetBuy = String(document.getElementById('dvd-min-net-buy')?.value || '').trim();
-        const maxNetBuy = String(document.getElementById('dvd-max-net-buy')?.value || '').trim();
-        const minBuyDom = String(document.getElementById('dvd-min-buy-dom')?.value || '').trim();
-        const minBuyAccel = String(document.getElementById('dvd-min-buy-accel')?.value || '').trim();
-        const minBsRatio = String(document.getElementById('dvd-min-bs-ratio')?.value || '').trim();
-        const minBuyLiq = String(document.getElementById('dvd-min-buy-liq')?.value || '').trim();
-        const maxHolderConc = String(document.getElementById('dvd-max-holder-conc')?.value || '').trim();
-        const maxRoundTrip = String(document.getElementById('dvd-max-round-trip')?.value || '').trim();
-        const minBondingCurve = String(document.getElementById('dvd-min-bonding-curve')?.value || '').trim();
-        const maxBondingCurve = String(document.getElementById('dvd-max-bonding-curve')?.value || '').trim();
-        const minDevTokens = String(document.getElementById('dvd-min-dev-tokens')?.value || '').trim();
-        const maxDevTokens = String(document.getElementById('dvd-max-dev-tokens')?.value || '').trim();
         const limit = document.getElementById('dvd-limit')?.value || '100';
-
-        const lastIdx = sortVal.lastIndexOf('_');
-        const sortBy = lastIdx !== -1 ? sortVal.slice(0, lastIdx) : sortVal;
-        const sortOrder = lastIdx !== -1 ? sortVal.slice(lastIdx + 1) : 'desc';
+        const { params, category, sortBy, sortOrder } = buildDexValidatedQuery(page, limit);
         TABLE_SORT_STATE.dvd = { sortBy: sortBy || 'id', sortOrder: sortOrder || 'desc' };
         syncTableHeaderSortIndicators('dvd', sortBy || 'id', sortOrder || 'desc');
-
-        const params = new URLSearchParams({
-            page: page,
-            limit: limit,
-            search: search,
-            category: category,
-            status: status,
-            platform: platform,
-            exclude_platform: excludePlatform,
-            timeframe: timeframe,
-            sort_by: sortBy || 'id',
-            sort_order: sortOrder || 'desc'
-        });
-
-        if (timeframe === 'custom') {
-            const dateFrom = String(document.getElementById('dvd-date-from')?.value || '').trim();
-            const dateTo = String(document.getElementById('dvd-date-to')?.value || '').trim();
-            if (dateFrom) params.append('date_from', dateFrom);
-            if (dateTo) params.append('date_to', dateTo);
-        }
-
-        if (minMc) params.append('min_mc', minMc);
-        if (maxMc) params.append('max_mc', maxMc);
-        if (minLiquidity) params.append('min_liquidity', minLiquidity);
-        if (maxLiquidity) params.append('max_liquidity', maxLiquidity);
-        if (volumeTf) params.append('volume_tf', volumeTf);
-        if (minVolume) params.append('min_volume', minVolume);
-        if (maxVolume) params.append('max_volume', maxVolume);
-        if (perfTf) params.append('perf_tf', perfTf);
-        if (minPerf) params.append('min_perf', minPerf);
-        if (maxPerf) params.append('max_perf', maxPerf);
-        if (minAge) params.append('min_age', minAge);
-        if (maxAge) params.append('max_age', maxAge);
-        if (minMigrationAge) params.append('min_migration_age', minMigrationAge);
-        if (maxMigrationAge) params.append('max_migration_age', maxMigrationAge);
-        if (migrated && migrated !== 'all') params.append('migrated', migrated);
-        if (tokenNamePattern) params.append('token_name_pattern', tokenNamePattern);
-        if (tokenNameMode) params.append('token_name_mode', tokenNameMode);
-        if (wordFilter) params.append('word_filter', wordFilter);
-        if (outcomeFilter && outcomeFilter !== 'all') params.append('outcome_filter', outcomeFilter);
-        if (pathFilter && pathFilter !== 'all') params.append('path_filter', pathFilter);
-        if (minPeak1h) params.append('min_peak_1h', minPeak1h);
-        if (minPeak4h) params.append('min_peak_4h', minPeak4h);
-        if (maxPreDd) params.append('max_pre_dd', maxPreDd);
-        if (netBuyFilter && netBuyFilter !== 'all') params.append('net_buy_filter', netBuyFilter);
-        if (indPreset && indPreset !== 'all') params.append('ind_preset', indPreset);
-        if (minNetBuy) params.append('min_net_buy', minNetBuy);
-        if (maxNetBuy) params.append('max_net_buy', maxNetBuy);
-        if (minBuyDom) params.append('min_buy_dom', minBuyDom);
-        if (minBuyAccel) params.append('min_buy_accel', minBuyAccel);
-        if (minBsRatio) params.append('min_bs_ratio', minBsRatio);
-        if (minBuyLiq) params.append('min_buy_liq', minBuyLiq);
-        if (maxHolderConc) params.append('max_holder_conc', maxHolderConc);
-        if (maxRoundTrip) params.append('max_round_trip', maxRoundTrip);
-        if (minBondingCurve) params.append('min_bonding_curve', minBondingCurve);
-        if (maxBondingCurve) params.append('max_bonding_curve', maxBondingCurve);
-        if (minDevTokens) params.append('min_dev_tokens', minDevTokens);
-        if (maxDevTokens) params.append('max_dev_tokens', maxDevTokens);
-
         updateDexValidatedDataActiveFiltersCount();
 
         const res = await fetch(`/api/dex-validated/records?${params.toString()}`, { cache: 'no-store' });
@@ -6009,72 +6089,25 @@ function renderDexValidatedDataPagination(total, count, page, totalPages) {
 }
 
 async function exportDexValidatedDataCSV() {
-    try {
-        const tf = document.getElementById('dvd-timeframe')?.value || 'all';
-        let fetchUrl = `/api/dex-validated/records?page=1&limit=10000&timeframe=${encodeURIComponent(tf)}`;
-        if (tf === 'custom') {
-            const dateFrom = String(document.getElementById('dvd-date-from')?.value || '').trim();
-            const dateTo = String(document.getElementById('dvd-date-to')?.value || '').trim();
-            if (dateFrom) fetchUrl += `&date_from=${encodeURIComponent(dateFrom)}`;
-            if (dateTo) fetchUrl += `&date_to=${encodeURIComponent(dateTo)}`;
-        }
-        const res = await fetch(fetchUrl, { cache: 'no-store' });
-        const data = await res.json();
-        if (!data.success || !data.records || data.records.length === 0) {
-            alert('No DEX Validated records available to export.');
-            return;
-        }
-        const headers = ['ID', 'Time', 'Token Name', 'CA', 'Category', 'Platform', 'Market Cap', 'Liquidity USD', 'Vol 5m', 'Vol 1h', 'Vol 6h', 'Vol 24h', 'Creation Age', 'Migration Age', 'Perf 5m %', 'Perf 1h %', 'Perf 6h %', 'Perf 24h %', '1h Peak Mult', '1h Max MC', '1h Min MC', '1h Pre-Peak Low MC', '1h Pre-Peak DD %', '1h Path', '4h Peak Mult', '4h Max MC', '4h Min MC', '4h Pre-Peak Low MC', '4h Pre-Peak DD %', '4h Path', 'Status', 'Reason', 'DEX URL'];
-        const csvRows = [headers.join(',')];
-        data.records.forEach(r => {
-            const vals = [
-                r.id,
-                r.timestamp ? new Date(r.timestamp * 1000).toISOString() : (r.created_at || ''),
-                `"${String(r.token_name || '').replace(/"/g, '""')}"`,
-                r.ca || '',
-                r.category_display || '',
-                `"${String(r.platform || '').replace(/"/g, '""')}"`,
-                `"${String(r.market_cap || '').replace(/"/g, '""')}"`,
-                r.liquidity_usd || 0,
-                r.volume_5m || 0,
-                r.volume_1h || 0,
-                r.volume_6h || 0,
-                r.volume_24h || 0,
-                `"${String(r.creation_age || '').replace(/"/g, '""')}"`,
-                `"${String(r.migration_age || '').replace(/"/g, '""')}"`,
-                r.perf_5m || 0,
-                r.perf_1h || 0,
-                r.perf_6h || 0,
-                r.perf_24h || 0,
-                r.peak_mult_1h ?? '',
-                r.max_mc_1h ?? '',
-                r.min_mc_1h ?? '',
-                r.pre_peak_low_mc_1h ?? '',
-                r.pre_peak_dd_1h_pct ?? '',
-                r.path_1h || '',
-                r.peak_mult_4h ?? '',
-                r.max_mc_4h ?? '',
-                r.min_mc_4h ?? '',
-                r.pre_peak_low_mc_4h ?? '',
-                r.pre_peak_dd_4h_pct ?? '',
-                r.path_4h || '',
-                r.status || '',
-                `"${String(r.reason || '').replace(/"/g, '""')}"`,
-                r.dex_url || ''
-            ];
-            csvRows.push(vals.join(','));
-        });
-        const blob = new Blob([csvRows.join('\n')], { type: 'text/csv;charset=utf-8;' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `dex_validated_data_${new Date().toISOString().slice(0, 10)}.csv`;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-    } catch (e) {
-        alert('Failed to export CSV: ' + e.message);
-    }
+    const button = document.querySelector('button[onclick="exportDexValidatedDataCSV()"]');
+    await runExportWithButton(button, 'Exporting...', async (progress) => {
+        const { params } = buildDexValidatedQuery(1, 2000);
+        const rows = await fetchAllTableRows('/api/dex-validated/records', params, 'records',
+            (n, total) => progress(`Exporting ${n.toLocaleString()} / ${Number(total).toLocaleString()}`));
+        if (!rows.length) { alert('No DEX Validated records match the current filters.'); return; }
+        const headers = ['ID', 'Time', 'Token Name', 'CA', 'Category', 'Signal Type', 'Order Status', 'Platform', 'Market Cap', 'Liquidity USD',
+            'Vol 5m', 'Vol 1h', 'Vol 6h', 'Vol 24h', 'Creation Age', 'Migration Age', 'Migration Status',
+            'Perf 5m %', 'Perf 1h %', 'Perf 6h %', 'Perf 24h %', 'Detection Seconds', ...OUTCOME_EXPORT_HEADERS, ...AKOUEFLOW_EXPORT_COLUMNS.map(c => c[1]),
+            'Status', 'Reason', 'DEX URL'];
+        const out = rows.map(r => [
+            r.id, r.timestamp ? new Date(r.timestamp * 1000).toISOString() : (r.created_at || ''),
+            r.token_name || r.name, r.ca, r.category_display, r.signal_type, r.order_status, r.platform, r.market_cap, r.liquidity_usd,
+            r.volume_5m, r.volume_1h, r.volume_6h, r.volume_24h, r.creation_age || r.age, r.migration_age, r.migration_status,
+            r.perf_5m, r.perf_1h, r.perf_6h, r.perf_24h, r.detection_seconds, ...outcomeExportValues(r), ...akoueflowExportValues(r),
+            r.status, r.reason, r.dex_url,
+        ]);
+        downloadCsv(`dex_validated_data_${new Date().toISOString().slice(0, 10)}.csv`, headers, out);
+    });
 }
 
 async function loadDashboardOverview(showToast = false) {
@@ -7205,6 +7238,19 @@ function onOutcomeCustomDateChanged() {
     }
 }
 
+// Outcomes Lab min/max range filters that map 1:1 to a workflow 'indicator' rule.
+// key = rule search_text, min/max = custom filter keys sent to the backend.
+const OUTCOME_RANGE_FILTERS = [
+    { key: 'buy_pressure_accel', min: 'min_buy_press_accel', max: 'max_buy_press_accel', minId: 'outcomes-filter-min-buy-press-accel', maxId: 'outcomes-filter-max-buy-press-accel' },
+    { key: 'sell_vol_accel', min: 'min_sell_accel', max: 'max_sell_accel', minId: 'outcomes-filter-min-sell-accel', maxId: 'outcomes-filter-max-sell-accel' },
+    { key: 'volume_buy_5m_usd', min: 'min_buy_vol_5m', max: 'max_buy_vol_5m', minId: 'outcomes-filter-min-buy-vol-5m', maxId: 'outcomes-filter-max-buy-vol-5m' },
+    { key: 'volume_sell_5m_usd', min: 'min_sell_vol_5m', max: 'max_sell_vol_5m', minId: 'outcomes-filter-min-sell-vol-5m', maxId: 'outcomes-filter-max-sell-vol-5m' },
+    { key: 'volume_buy_1h_usd', min: 'min_buy_vol_1h', max: 'max_buy_vol_1h', minId: 'outcomes-filter-min-buy-vol-1h', maxId: 'outcomes-filter-max-buy-vol-1h' },
+    { key: 'volume_sell_1h_usd', min: 'min_sell_vol_1h', max: 'max_sell_vol_1h', minId: 'outcomes-filter-min-sell-vol-1h', maxId: 'outcomes-filter-max-sell-vol-1h' },
+    { key: 'unique_buyers', min: 'min_unique_buyers', max: 'max_unique_buyers', minId: 'outcomes-filter-min-unique-buyers', maxId: 'outcomes-filter-max-unique-buyers' },
+    { key: 'unique_sellers', min: 'min_unique_sellers', max: 'max_unique_sellers', minId: 'outcomes-filter-min-unique-sellers', maxId: 'outcomes-filter-max-unique-sellers' },
+];
+
 function handleOutcomesWorkflowSelect(wfId) {
     outcomesState.activeWorkflowId = wfId || null;
     const summaryEl = document.getElementById('outcomes-active-filter-summary');
@@ -7261,7 +7307,7 @@ function handleOutcomesWorkflowSelect(wfId) {
             }
             else if (rtype === 'category') { pf.category = stext; }
             else if (rtype === 'dex_payment') { pf.dex_payment_min = tmin; pf.dex_payment_max = tmax; pf.dex_payment_label = stext; }
-            else if (rtype === 'token_name') { pf.name_mode = rtext || 'include'; pf.name_filter = stext; }
+            else if (rtype === 'token_name') { pf.name_mode = rtext || 'include'; pf.name_filter = textFilterRuleToInput(stext); }
             else if (rtype === 'filter') { pf.word_mode = rtext || 'include'; pf.word_filter = stext; }
             else if (rtype === 'extract_ca') { pf.extract_ca = 'yes'; }
             else if (rtype === 'indicator') {
@@ -7269,8 +7315,11 @@ function handleOutcomesWorkflowSelect(wfId) {
                 if (ikey === 'net_buy_pressure') { pf.min_net_buy = tmin; pf.max_net_buy = tmax; }
                 else if (ikey === 'buy_dominance_pct') { pf.min_buy_dom = tmin; }
                 else if (ikey === 'buy_vol_accel') { pf.min_buy_accel = tmin; }
-                else if (ikey === 'sell_vol_accel') { pf.max_sell_accel = tmax; }
-                else if (ikey === 'buy_pressure_accel') { pf.min_buy_press_accel = tmin; }
+                else if (OUTCOME_RANGE_FILTERS.some(s => s.key === ikey)) {
+                    const spec = OUTCOME_RANGE_FILTERS.find(s => s.key === ikey);
+                    pf[spec.min] = tmin;
+                    pf[spec.max] = tmax;
+                }
                 else if (ikey === 'net_buy_to_liq') { pf.min_buy_liq = tmin; }
                 else if (ikey === 'vol_to_mc') { pf.min_vol_mc = tmin; }
                 else if (ikey === 'vol_to_liq') { pf.min_vol_liq = tmin; }
@@ -7327,8 +7376,10 @@ function handleOutcomesWorkflowSelect(wfId) {
     setVal('outcomes-filter-max-net-buy', pf.max_net_buy);
     setVal('outcomes-filter-min-buy-dom', pf.min_buy_dom);
     setVal('outcomes-filter-min-buy-accel', pf.min_buy_accel);
-    setVal('outcomes-filter-max-sell-accel', pf.max_sell_accel);
-    setVal('outcomes-filter-min-buy-press-accel', pf.min_buy_press_accel);
+    OUTCOME_RANGE_FILTERS.forEach(s => {
+        setVal(s.minId, pf[s.min]);
+        setVal(s.maxId, pf[s.max]);
+    });
     setVal('outcomes-filter-min-bs-ratio', pf.min_bs_ratio);
     setVal('outcomes-filter-min-buy-liq', pf.min_buy_liq);
     setVal('outcomes-filter-min-vol-mc', pf.min_vol_mc);
@@ -7368,6 +7419,10 @@ function applyOutcomeIndicatorPreset(preset) {
     if (minBuyAccel) minBuyAccel.value = '';
     if (maxSellAccel) maxSellAccel.value = '';
     if (minBuyPressAccel) minBuyPressAccel.value = '';
+    ['outcomes-filter-min-sell-accel', 'outcomes-filter-max-buy-press-accel'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.value = '';
+    });
     if (minBsRatio) minBsRatio.value = '';
     if (minBuyLiq) minBuyLiq.value = '';
     if (minVolMc) minVolMc.value = '';
@@ -7450,7 +7505,8 @@ function resetOutcomesFilters() {
         'outcomes-filter-min-vol-mc', 'outcomes-filter-min-vol-liq',
         'outcomes-filter-max-holder-conc', 'outcomes-filter-max-round-trip',
         'outcomes-filter-min-bonding-curve', 'outcomes-filter-max-bonding-curve',
-        'outcomes-filter-min-dev-tokens', 'outcomes-filter-max-dev-tokens'
+        'outcomes-filter-min-dev-tokens', 'outcomes-filter-max-dev-tokens',
+        ...OUTCOME_RANGE_FILTERS.flatMap(s => [s.minId, s.maxId])
     ];
     textIds.forEach(id => {
         const el = document.getElementById(id);
@@ -7577,11 +7633,12 @@ function collectOutcomesCustomFilters() {
     const minBuyAccel = getNum('outcomes-filter-min-buy-accel');
     if (minBuyAccel !== null) customFilters.min_buy_accel = minBuyAccel;
 
-    const maxSellAccel = getNum('outcomes-filter-max-sell-accel');
-    if (maxSellAccel !== null) customFilters.max_sell_accel = maxSellAccel;
-
-    const minBuyPressAccel = getNum('outcomes-filter-min-buy-press-accel');
-    if (minBuyPressAccel !== null) customFilters.min_buy_press_accel = minBuyPressAccel;
+    OUTCOME_RANGE_FILTERS.forEach(s => {
+        const lo = getNum(s.minId);
+        const hi = getNum(s.maxId);
+        if (lo !== null) customFilters[s.min] = lo;
+        if (hi !== null) customFilters[s.max] = hi;
+    });
 
     const minBsRatio = getNum('outcomes-filter-min-bs-ratio');
     if (minBsRatio !== null) customFilters.min_bs_ratio = minBsRatio;
@@ -7644,6 +7701,7 @@ async function runOutcomesSimulation() {
             custom_filters: customFilters
         };
 
+        outcomesState.lastPayload = payload;
         const res = await fetch('/api/outcomes/simulate', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -7904,7 +7962,11 @@ function renderOutcomesTable(tokens) {
     }
 
     if (countBadge) {
-        countBadge.textContent = `${filtered.length} of ${tokens.length} signals`;
+        const totalMatched = outcomesState.lastResult?.matched_count ?? tokens.length;
+        const truncated = !!outcomesState.lastResult?.tokens_truncated;
+        countBadge.textContent = truncated
+            ? `${filtered.length} shown · top ${tokens.length.toLocaleString()} of ${Number(totalMatched).toLocaleString()} signals (Export CSV includes all)`
+            : `${filtered.length} of ${tokens.length} signals`;
     }
 
     if (!filtered || filtered.length === 0) {
@@ -8034,8 +8096,28 @@ function renderOutcomesTable(tokens) {
     tbody.innerHTML = rowsHtml;
 }
 
-function exportOutcomesCSV() {
-    const tokens = outcomesState.lastResult?.tokens || outcomesState.lastResult?.matched_tokens;
+async function exportOutcomesCSV() {
+    let tokens = outcomesState.lastResult?.tokens || outcomesState.lastResult?.matched_tokens;
+    // The table only receives the top matches; fetch every matched token for the export.
+    if (outcomesState.lastResult?.tokens_truncated && outcomesState.lastPayload) {
+        const button = document.querySelector('button[onclick="exportOutcomesCSV()"]');
+        const original = button ? button.innerHTML : null;
+        try {
+            if (button) { button.disabled = true; button.innerHTML = '<span>Exporting...</span>'; }
+            const res = await fetch('/api/outcomes/simulate', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ ...outcomesState.lastPayload, all_tokens: true })
+            });
+            const full = await res.json();
+            if (full && full.success && Array.isArray(full.tokens)) tokens = full.tokens;
+        } catch (e) {
+            alert('Export failed: ' + e.message);
+            return;
+        } finally {
+            if (button) { button.disabled = false; button.innerHTML = original; }
+        }
+    }
     if (!tokens || !Array.isArray(tokens) || tokens.length === 0) {
         if (typeof showAppToast === 'function') {
             showAppToast('No simulation outcome data available to export.', 'warning');
@@ -8044,43 +8126,18 @@ function exportOutcomesCSV() {
         }
         return;
     }
-
-    const headers = [
-        'Symbol', 'Name', 'Address', 'Platform', 'Signal Type', 'Timestamp',
-        'Entry MC', 'Liquidity', 'Volume 24h',
-        'Net Buy Pressure', 'Buy Dom %', 'Buyer/Seller Ratio', 'Buy Accel',
-        '1h Peak Mult', '4h Peak Mult',
-        'Pre Peak DD %', 'Trajectory'
-    ];
-
-    const rows = tokens.map(t => [
-        `"${(t.symbol || t.name || '').replace(/"/g, '""')}"`,
-        `"${(t.name || '').replace(/"/g, '""')}"`,
-        `"${t.ca || t.token_address || ''}"`,
-        `"${t.platform || ''}"`,
-        `"${t.signal_type || t.event_type || ''}"`,
-        `"${t.event_ts || t.timestamp || ''}"`,
-        t.market_cap || t.entry_mc || 0,
-        t.liquidity_usd || t.liquidity || 0,
-        t.volume_24h || 0,
-        t.indicators?.net_buy_pressure ?? '',
-        t.indicators?.buy_dominance_pct ?? '',
-        t.indicators?.buyer_seller_ratio ?? '',
-        t.indicators?.buy_vol_accel ?? '',
-        t.peak_mult_1h || 1.0,
-        t.peak_mult_4h || 1.0,
-        t.pre_peak_dd_1h_pct ?? t.min_drawdown_pct ?? 0,
-        `"${t.path_1h || t.trajectory || ''}"`
+    const headers = ['Name', 'CA', 'Platform', 'Source', 'Signal Type', 'Signal Time (UTC)', 'Entry Market Cap', 'Entry MC ($)', 'Liquidity USD',
+        'Volume 5m', 'Volume 1h', 'Volume 6h', 'Volume 24h', 'Creation Age', 'Migration Age', 'Migration Status',
+        'Perf 5m %', 'Perf 1h %', 'Perf 6h %', 'Perf 24h %', 'Best Peak (x)', ...OUTCOME_EXPORT_HEADERS, ...AKOUEFLOW_EXPORT_COLUMNS.map(c => c[1]),
+        'DEX Payment', 'Tracked Address', 'Status', 'Reason', 'DEX URL'];
+    const out = tokens.map(t => [
+        t.name, t.ca || t.token_address, t.platform, t.source_system, t.signal_type || t.event_type, t.event_date || t.event_ts || t.timestamp,
+        t.market_cap, t.entry_mc, t.liquidity_usd ?? t.liquidity, t.volume_5m, t.volume_1h, t.volume_6h, t.volume_24h,
+        t.age, t.migration_age, t.migration_status, t.perf_5m, t.perf_1h, t.perf_6h, t.perf_24h, t.best_peak,
+        ...outcomeExportValues(t), ...akoueflowExportValues(t),
+        t.amount, t.tracked_address, t.status, t.reason, t.dex_url,
     ]);
-
-    const csvContent = 'data:text/csv;charset=utf-8,' + [headers.join(','), ...rows.map(e => e.join(','))].join('\n');
-    const encodedUri = encodeURI(csvContent);
-    const link = document.createElement('a');
-    link.setAttribute('href', encodedUri);
-    link.setAttribute('download', `outcomes_simulation_${outcomesState.system}_${outcomesState.timeframe}_${Date.now()}.csv`);
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+    downloadCsv(`outcomes_simulation_${outcomesState.system}_${outcomesState.timeframe}_${new Date().toISOString().slice(0, 10)}.csv`, headers, out);
 }
 
 // Global Enter key handler for Outcome Lab criteria inputs
