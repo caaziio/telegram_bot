@@ -324,8 +324,6 @@ def _cache_db_path():
 
 
 def _reset_cache_file(path):
-    # The cache is rebuilt from Supabase on every start, exactly like the old
-    # in-memory index, so stale or cloud-deleted rows never survive a restart.
     for suffix in ("", "-wal", "-shm", "-journal"):
         try:
             os.remove(path + suffix)
@@ -338,7 +336,8 @@ def get_db():
 
     It lives in a file on disk instead of ``:memory:`` so the tables do not count
     against the bot's RAM; the OS page cache keeps the hot pages and can drop them
-    under memory pressure. Losing the file is harmless: it is rebuilt on startup.
+    under memory pressure. It is kept between restarts; losing it is harmless, the
+    sync loop downloads it again (newest rows first).
     """
     global global_conn
     with db_lock:
@@ -346,13 +345,27 @@ def get_db():
             return global_conn
 
         path = _cache_db_path()
-        _reset_cache_file(path)
+        # The cache is kept between restarts and topped up incrementally: re-downloading
+        # every row from Supabase on each start fails on a slow connection. Set
+        # CACHE_RESET_ON_START=1 to force a full rebuild; a damaged file is rebuilt too.
+        if (os.environ.get("CACHE_RESET_ON_START") or "").strip().lower() in ("1", "true", "yes"):
+            _reset_cache_file(path)
+        elif os.path.exists(path):
+            try:
+                probe = sqlite3.connect(path, timeout=30)
+                ok = probe.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+                probe.close()
+            except sqlite3.Error:
+                ok = False
+            if not ok:
+                print(f"[CACHE DB] Cache file failed its integrity check; rebuilding from Supabase.", flush=True)
+                _reset_cache_file(path)
         global_conn = sqlite3.connect(path, timeout=30, check_same_thread=False)
         print(f"[CACHE DB] Using on-disk query cache at {path}", flush=True)
         try:
             global_conn.execute("PRAGMA journal_mode = WAL;")
-            # A crash only loses a cache that is rebuilt from Supabase anyway.
-            global_conn.execute("PRAGMA synchronous = OFF;")
+            # NORMAL is crash-safe in WAL mode, which matters now that the file is kept.
+            global_conn.execute("PRAGMA synchronous = NORMAL;")
             # Cap SQLite's own page cache (~32 MB) so RAM stays flat as tables grow.
             global_conn.execute("PRAGMA cache_size = -32000;")
         except Exception as e:
