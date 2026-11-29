@@ -35,6 +35,73 @@ def get_sorted_trading_pairs(pairs):
         return (has_pc, liq, vol)
     return sorted(pairs, key=pair_score, reverse=True)
 
+
+# Pools thinner than this are ignored for market cap whenever a deeper pool exists:
+# a dust pool or a stale pre-migration bonding-curve pair can show a last price far
+# from where the token really trades.
+MIN_MARKET_CAP_POOL_LIQUIDITY_USD = 1_000
+
+
+def filter_token_pairs(pairs, ca):
+    """Keep only the pairs where ``ca`` is the base token.
+
+    DexScreener's ``/tokens/{ca}`` also returns pools where the token is the quote
+    side (``OTHER/TOKEN``). A pair's name, price, marketCap and price changes all
+    describe its base token, so those pools would report another token's data.
+    """
+    target = str(ca or '').strip().lower()
+    if not target:
+        return list(pairs or [])
+    return [
+        p for p in (pairs or [])
+        if isinstance(p, dict) and str((p.get('baseToken') or {}).get('address') or '').strip().lower() == target
+    ]
+
+
+def _positive_number(value):
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    return num if num > 0 else None
+
+
+def _pair_market_cap(pair):
+    # Prefer circulating market cap; FDV also counts locked supply.
+    return _positive_number(pair.get('marketCap')) or _positive_number(pair.get('fdv'))
+
+
+def _pair_depth(pair):
+    liq = _positive_number((pair.get('liquidity') or {}).get('usd')) or 0.0
+    vol = _positive_number((pair.get('volume') or {}).get('h24')) or 0.0
+    return liq, vol
+
+
+def select_market_cap(pairs):
+    """Return ``(raw_market_cap, pair)`` from the deepest pool that reports one.
+
+    Pass pairs already narrowed with ``filter_token_pairs``. Pools under
+    ``MIN_MARKET_CAP_POOL_LIQUIDITY_USD`` are used only if no deeper pool exists.
+    Returns ``(None, None)`` when no pool reports a market cap.
+    """
+    candidates = [p for p in (pairs or []) if isinstance(p, dict) and _pair_market_cap(p)]
+    if not candidates:
+        return None, None
+    deep = [p for p in candidates if _pair_depth(p)[0] >= MIN_MARKET_CAP_POOL_LIQUIDITY_USD]
+    best = max(deep or candidates, key=_pair_depth)
+    return _pair_market_cap(best), best
+
+
+def format_market_cap(raw_mc):
+    """Format a USD market cap the way it is stored and shown ("$1.23M", "$45.60K")."""
+    if not isinstance(raw_mc, (int, float)) or raw_mc <= 0:
+        return "Unknown"
+    if raw_mc >= 1_000_000:
+        return f"${raw_mc/1_000_000:.2f}M"
+    if raw_mc >= 1_000:
+        return f"${raw_mc/1_000:.2f}K"
+    return f"${raw_mc:.2f}"
+
 def extract_best_price_change(pairs):
     """
     Extract best m5, h1, h6, h24 price change percentages across all pairs.
@@ -201,8 +268,11 @@ async def check_token_migration(ca, pairs):
     # 4. Determine migration status and details
     if is_completed_on_chain:
         is_migrated = True
-        current_location = "Raydium"
-        migration_detail = "Yes (to Raydium)"
+        # The curve is complete on-chain but DexScreener may still list the curve
+        # as the main pool. Graduates go to PumpSwap; never assume Raydium.
+        if primary_dex in ("", "pumpfun"):
+            current_location = "Pumpswap"
+        migration_detail = f"Yes (to {current_location})"
     elif primary_dex == "pumpfun":
         is_migrated = False
         migration_detail = "No (Still on pump.fun)"

@@ -19,10 +19,13 @@ from bot.services.dex_enrichment import (
     check_token_migration,
     extract_best_price_change,
     extract_pair_market_metrics,
+    filter_token_pairs,
     format_akoueflow_indicators_block,
     format_dex_validated_metrics_block,
+    format_market_cap,
     format_usd_metric,
     get_sorted_trading_pairs,
+    select_market_cap,
 )
 from bot.services.telegram_utils import safe_send_message
 from bot.services.token_indicators import synthesize_token_indicators
@@ -279,7 +282,7 @@ def get_wallet_history_transactions():
 
                             if token_response.status_code == 200:
                                 token_data = token_response.json()
-                                pairs = token_data.get("pairs", [])
+                                pairs = filter_token_pairs(token_data.get("pairs") or [], token)
                                 if pairs:
                                     sorted_pairs = get_sorted_trading_pairs(pairs)
                                     primary_pair = sorted_pairs[0]
@@ -287,15 +290,7 @@ def get_wallet_history_transactions():
                                     project_name = primary_pair.get("baseToken", {}).get("name", "Unknown")
 
                                     # mc
-                                    all_mcs = [p.get("marketCap") or p.get("fdv") for p in pairs if isinstance(p.get("marketCap") or p.get("fdv"), (int, float)) and (p.get("marketCap") or p.get("fdv")) > 0]
-                                    raw_mc = max(all_mcs) if all_mcs else (primary_pair.get("marketCap") or primary_pair.get("fdv"))
-                                    if isinstance(raw_mc, (int, float)):
-                                        if raw_mc >= 1_000_000:
-                                            mc_str = f"${raw_mc/1_000_000:.2f}M"
-                                        elif raw_mc >= 1_000:
-                                            mc_str = f"${raw_mc/1_000:.2f}K"
-                                        else:
-                                            mc_str = f"${raw_mc:.2f}"
+                                    mc_str = format_market_cap(select_market_cap(pairs)[0])
 
                                     # Age (From creation) - oldest pair creation time
                                     creation_times = [p.get("pairCreatedAt") for p in pairs if p.get("pairCreatedAt")]
@@ -324,7 +319,7 @@ def get_wallet_history_transactions():
                                         standard_dex_pair = None
                                         for p in sorted_pairs:
                                             d_id = p.get("dexId", "").lower()
-                                            if d_id not in ["pumpfun", "moonshot", "pumpswap"]:
+                                            if d_id not in ["pumpfun", "moonshot"]:  # PumpSwap is post-migration
                                                 standard_dex_pair = p
                                                 break
 

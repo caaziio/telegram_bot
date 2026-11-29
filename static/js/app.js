@@ -3422,7 +3422,8 @@ function validateTextFilterInput(el) {
     const raw = String(el.value || '').trim();
     let pattern = null;
     if (/^regex:/i.test(raw)) pattern = raw.slice(6).trim();
-    else if (/[\^$\\()[\]{}+?]/.test(raw) || raw.includes('.*')) pattern = raw;
+    // $ ( ) + ? alone are literal (token names like "$WIF" or "Trump (Official)").
+    else if (/[\^\\[\]{}]/.test(raw) || raw.includes('.*') || raw.includes('.+') || /\([^()]*\|[^()]*\)/.test(raw)) pattern = raw;
     let error = '';
     if (pattern) {
         try { new RegExp(pattern, 'i'); } catch (e) { error = e.message; }

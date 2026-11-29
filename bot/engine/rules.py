@@ -115,7 +115,7 @@ def process_message_logic(text, rules, context=None):
                 # If not found, look for general "age" line that is NOT a migration line
                 if not age_line:
                     for line in lines:
-                        if 'age' in line.lower() and 'migration' not in line.lower():
+                        if re.search(r'\bage\b', line, re.IGNORECASE) and 'migration' not in line.lower():
                             age_line = line
                             break
 
@@ -132,7 +132,9 @@ def process_message_logic(text, rules, context=None):
             if age_text:
                 debug_log(f"      [TOKEN AGE] Extracted age text: '{age_text}'")
                 # Check for "Just now" or "New" which imply 0 minutes
-                if re.search(r'(?:Just now|New)', age_text, re.IGNORECASE):
+                if age_type == 'migration' and age_text.strip() in ('0', '-', 'N/A'):
+                    token_minutes = None  # not migrated: there is no migration age
+                elif re.search(r'(?:Just now|New)', age_text, re.IGNORECASE):
                     token_minutes = 0
                 elif re.search(r'Unknown', age_text, re.IGNORECASE):
                     token_minutes = None  # Explicitly unknown
@@ -148,17 +150,6 @@ def process_message_logic(text, rules, context=None):
                     else:
                         token_minutes = (d * 1440) + (h * 60) + m
                         debug_log(f"      [TOKEN AGE] Parsed: d={d}, h={h}, m={m} → {token_minutes} minutes")
-            else:
-                # If no age_line found, see if we can find a standalone time pattern in the whole text (only for creation fallback)
-                if age_type != 'migration':
-                    standalone_match = re.search(r'(?:(\d+)\s*(?:d|day)s?)?\s*,?\s*(?:(\d+)\s*(?:h|hr|hour)s?)?\s*,?\s*(?:(\d+)\s*(?:m|min|minute)s?)', text, re.IGNORECASE) if text else None
-                    if standalone_match and (standalone_match.group(1) or standalone_match.group(2) or standalone_match.group(3)):
-                        d = int(standalone_match.group(1) or 0)
-                        h = int(standalone_match.group(2) or 0)
-                        m = int(standalone_match.group(3) or 0)
-                        token_minutes = (d * 1440) + (h * 60) + m
-                        debug_log(f"      [TOKEN AGE] Parsed standalone: d={d}, h={h}, m={m} → {token_minutes} minutes")
-
             # If the age is unknown, drop the message
             if token_minutes is None:
                 debug_log("      [TOKEN AGE] DROPPING: Token age is unknown or not found")
@@ -199,16 +190,17 @@ def process_message_logic(text, rules, context=None):
                 max_perf = float(max_str) if max_str and str(max_str).strip() != "" else float('inf')
 
                 # Look for e.g., '5m: +67%' or '1h: -27%'
-                pattern = rf'{timeframe_clean}:\s*([+\-]?\d+(?:\.\d+)?)%'
+                pattern = rf'(?<![\w.]){timeframe_clean}:\s*([+\-]?[\d,]*\.?\d+)%'
                 match = re.search(pattern, text, re.IGNORECASE)
                 if match:
-                    actual_performance = float(match.group(1))
+                    actual_performance = float(match.group(1).replace(',', ''))
                     if not (min_perf <= actual_performance <= max_perf):
                         return None, True, f"Dropped by Performance Filter ({timeframe_clean}: {actual_performance}% not between {min_perf}% and {max_perf}%)"
                     else:
                         debug_log(f"      [PERF] PASSED: {timeframe_clean} = {actual_performance}%")
-                else:
-                    debug_log(f"      [PERF] PASSED: No '{timeframe_clean}:' pattern found in text (filter skipped)")
+                elif min_perf != float('-inf') or max_perf != float('inf'):
+                    # Same as market cap / liquidity / volume: an unknown value fails a set bound.
+                    return None, True, f"Dropped by Performance Filter ({timeframe_clean} performance is Unknown)"
             except ValueError:
                 pass
 
@@ -232,7 +224,7 @@ def process_message_logic(text, rules, context=None):
                         # Override Order Type display name if a custom label is specified
                         label = (rule.get('search_text') or '').strip()
                         if label:
-                            processed_text = re.sub(r'(Order:\s*📦\s*)(.*)', rf'\1{label}', processed_text)
+                            processed_text = re.sub(r'(Order:\s*📦\s*)(.*)', lambda m: m.group(1) + label, processed_text)
                 else:
                     if min_p > 0:
                         return None, True, "Dropped by DEX Payment Filter (No payment amount found in text)"
@@ -266,14 +258,11 @@ def process_message_logic(text, rules, context=None):
                 max_mc = float(max_mc_str) if max_mc_str and str(max_mc_str).strip() != "" else float('inf')
 
                 # Extract MC from string: "💰 Market Cap: $1.20M" or "$500.5K" or "$500"
-                mc_match = re.search(r'Market Cap:\s*\$?([\d\.]+)([KM]?)', text, re.IGNORECASE)
+                mc_match = re.search(r'Market Cap:\s*\$?([\d,]*\.?\d+)\s*([KMB]?)', text, re.IGNORECASE)
                 if mc_match:
-                    val = float(mc_match.group(1))
+                    val = float(mc_match.group(1).replace(',', ''))
                     suffix = mc_match.group(2).upper()
-                    if suffix == 'K':
-                        val *= 1_000
-                    elif suffix == 'M':
-                        val *= 1_000_000
+                    val *= {'K': 1_000, 'M': 1_000_000, 'B': 1_000_000_000}.get(suffix, 1)
 
                     if not (min_mc <= val <= max_mc):
                         return None, True, f"Dropped by Market Cap Filter (Allowed: ${min_mc}-${max_mc}, Found: ${val})"
@@ -528,7 +517,7 @@ def process_message_logic(text, rules, context=None):
                 # message template (which always contains words like "Solana" or "DEX").
                 # Messages copied from Telegram channels: search the full message.
                 if context.get('signal_source'):
-                    corpus = token_own_text(context.get('token_name') or context.get('project_name'))
+                    corpus = token_own_text(context.get('token_name') or context.get('project_name'), context.get('token_symbol'))
                 else:
                     corpus = text
                 is_matched = text_filter_matches(search, corpus)

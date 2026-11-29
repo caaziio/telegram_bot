@@ -11,7 +11,8 @@ Filter text syntax (case-insensitive):
     regex:^pepe       advanced regular expression
 Legacy filters keep working:
     token_name_filter:{"exact": [...], "contains": [...]}   (workflow editor format)
-    a bare regex such as ^pepe or \\bai\\b (detected by regex-only characters)
+    a bare regex such as ^pepe, \\bai\\b, [0-9]+ or (pepe|doge) (detected by regex-only
+    syntax; $ ( ) + ? alone are literal, so "$WIF" or "Trump (Official)" match as names)
 An empty filter or ".*" matches everything.
 """
 
@@ -22,7 +23,20 @@ from functools import lru_cache
 TOKEN_NAME_FILTER_PREFIX = 'token_name_filter:'
 REGEX_PREFIX = 'regex:'
 # Characters that only make sense in a regex; their presence marks a legacy regex filter.
-_LEGACY_REGEX_CHARS = set('^$\\()[]{}+?')
+# $ ( ) + ? are NOT on this list: they appear in real token names ("$WIF",
+# "Trump (Official)", "AI+"), so on their own they are matched literally.
+_LEGACY_REGEX_CHARS = set('^\\[]{}')
+# "(pepe|doge)" is a regex group even without the characters above.
+_ALTERNATION_GROUP = re.compile(r'\([^()]*\|[^()]*\)')
+
+
+def _looks_like_legacy_regex(text):
+    return (
+        any(ch in _LEGACY_REGEX_CHARS for ch in text)
+        or '.*' in text
+        or '.+' in text
+        or bool(_ALTERNATION_GROUP.search(text))
+    )
 
 
 class TextFilter:
@@ -62,6 +76,9 @@ def _add_list_item(f, item):
         f.terms.append(('glob', item.casefold()))
     else:
         f.terms.append(('word', item.casefold()))
+        # "$WIF" is how tickers are written; also match the bare "WIF".
+        if item.startswith('$') and len(item) > 1:
+            f.terms.append(('word', item[1:].casefold()))
 
 
 def _compile_regex(f, pattern):
@@ -112,7 +129,7 @@ def parse_text_filter(raw):
             _compile_regex(f, body)
         return f
 
-    if any(ch in _LEGACY_REGEX_CHARS for ch in text) or '.*' in text:
+    if _looks_like_legacy_regex(text):
         _compile_regex(f, text)
         return f
 

@@ -18,10 +18,13 @@ from bot.services.dex_enrichment import (
     enrich_dex_validated_token,
     extract_best_price_change,
     extract_pair_market_metrics,
+    filter_token_pairs,
     format_akoueflow_indicators_block,
     format_dex_validated_metrics_block,
+    format_market_cap,
     format_usd_metric,
     get_sorted_trading_pairs,
+    select_market_cap,
 )
 from bot.services.dex_payments import get_dex_payment_info
 from bot.services.telegram_utils import safe_send_message
@@ -166,7 +169,8 @@ async def process_single_cto_item(item, target_channel, workflow_id, test_mode):
         return token_info
 
     token_data = token_response.json()
-    pairs = token_data.get("pairs") or []
+    # Only pools where this token is the base side describe this token.
+    pairs = filter_token_pairs(token_data.get("pairs") or [], ca)
 
     if not pairs:
         token_info["status"] = "skipped" if storage_table == 'dex_validated' else "error"
@@ -218,21 +222,9 @@ async def process_single_cto_item(item, target_channel, workflow_id, test_mode):
     }
     chain_id = chain_map.get(raw_chain, raw_chain.capitalize())
 
-    all_mcs = []
-    for p in pairs:
-        val = p.get("marketCap") or p.get("fdv")
-        if isinstance(val, (int, float)) and val > 0:
-            all_mcs.append(val)
-    raw_mc = max(all_mcs) if all_mcs else (primary_pair.get("marketCap") or primary_pair.get("fdv"))
-    if isinstance(raw_mc, (int, float)):
-        if raw_mc >= 1_000_000:
-            mc_str = f"${raw_mc/1_000_000:.2f}M"
-        elif raw_mc >= 1_000:
-            mc_str = f"${raw_mc/1_000:.2f}K"
-        else:
-            mc_str = f"${raw_mc:.2f}"
-    else:
-        mc_str = "Unknown"
+    # Market cap from the deepest pool, not the largest value across pools.
+    raw_mc, _ = select_market_cap(pairs)
+    mc_str = format_market_cap(raw_mc)
 
     # Calculate Age (From creation) and Age (After migration)
     age_creation_str = "Unknown"
@@ -277,7 +269,9 @@ async def process_single_cto_item(item, target_channel, workflow_id, test_mode):
         standard_dex_pair = None
         for p in sorted_pairs:
             d_id = p.get("dexId", "").lower()
-            if d_id not in ["pumpfun", "moonshot", "pumpswap"]:
+            # PumpSwap is where pump.fun tokens graduate to, so it counts as the
+            # post-migration pool; only the bonding curves themselves are excluded.
+            if d_id not in ["pumpfun", "moonshot"]:
                 standard_dex_pair = p
                 break
 
@@ -515,6 +509,7 @@ async def process_single_cto_item(item, target_channel, workflow_id, test_mode):
             modified_text, dropped, reason = process_message_logic(msg, wf.get('rules', []), context={
                 "payer_address": payer_address,
                 "token_name": project_name,
+                "token_symbol": (primary_pair.get("baseToken") or {}).get("symbol"),
                 "category": category_key_map.get(order_type, ''),
                 "signal_source": sig_source,
                 "boost_count": total_boosts,
@@ -612,7 +607,7 @@ async def process_single_cto_item(item, target_channel, workflow_id, test_mode):
                     ON CONFLICT(ca, signal_type, payment_timestamp, order_status) DO UPDATE SET
                         name=excluded.name,
                         platform=excluded.platform,
-                        market_cap=CASE WHEN COALESCE(dex_validated.perf_checked_stage, 0) > 0 THEN dex_validated.market_cap ELSE excluded.market_cap END,
+                        market_cap=CASE WHEN dex_validated.market_cap IS NULL OR TRIM(dex_validated.market_cap) = '' OR UPPER(TRIM(dex_validated.market_cap)) = 'UNKNOWN' THEN excluded.market_cap ELSE dex_validated.market_cap END,
                         age=excluded.age,
                         perf_5m=excluded.perf_5m,
                         perf_1h=excluded.perf_1h,
@@ -644,8 +639,9 @@ async def process_single_cto_item(item, target_channel, workflow_id, test_mode):
                 ).fetchone()
                 if persisted_dv_row and persisted_dv_row[0]:
                     db_status = persisted_dv_row[0]
-                # Re-detections keep the original entry market cap / signal time once
-                # 1h/4h results exist (see upsert above); push those to Supabase too.
+                # Re-detections keep the original entry market cap, and the original
+                # signal time once 1h/4h results exist (see upsert above); push those
+                # to Supabase too.
                 if persisted_dv_row:
                     persisted_entry_mc = persisted_dv_row[1]
                     persisted_fetched_at = persisted_dv_row[2]
@@ -728,7 +724,7 @@ async def process_single_cto_item(item, target_channel, workflow_id, test_mode):
                             token_name=excluded.token_name,
                             ca=excluded.ca,
                             platform=excluded.platform,
-                            market_cap=excluded.market_cap,
+                            market_cap=CASE WHEN wallet_payments.market_cap IS NULL OR TRIM(wallet_payments.market_cap) = '' OR UPPER(TRIM(wallet_payments.market_cap)) = 'UNKNOWN' THEN excluded.market_cap ELSE wallet_payments.market_cap END,
                             age=excluded.age,
                             migration_age=excluded.migration_age,
                             perf_5m=excluded.perf_5m,
@@ -758,7 +754,7 @@ async def process_single_cto_item(item, target_channel, workflow_id, test_mode):
                     if existing:
                         cursor.execute("""
                             UPDATE wallet_payments
-                            SET token_name=?, ca=?, platform=?, market_cap=?, age=?, migration_age=?, perf_5m=?, perf_1h=?, perf_6h=?, perf_24h=?, liquidity_usd=?, volume_5m=?, volume_1h=?, volume_6h=?, volume_24h=?, dex_url=?, migration_status=?, status=?, reason=?, formatted_message=?, metrics_data=?
+                            SET token_name=?, ca=?, platform=?, market_cap=CASE WHEN market_cap IS NULL OR TRIM(market_cap) = '' OR UPPER(TRIM(market_cap)) = 'UNKNOWN' THEN ? ELSE market_cap END, age=?, migration_age=?, perf_5m=?, perf_1h=?, perf_6h=?, perf_24h=?, liquidity_usd=?, volume_5m=?, volume_1h=?, volume_6h=?, volume_24h=?, dex_url=?, migration_status=?, status=?, reason=?, formatted_message=?, metrics_data=?
                             WHERE id=?
                         """, (
                             project_name, ca, chain_id, mc_str, age_creation_str, age_migration_str, perf_5m, perf_1h, perf_6h, perf_24h, liquidity_usd, volume_5m, volume_1h, volume_6h, volume_24h, dex_url, migration_status_formatted, db_status, token_info.get("reason"), send_text, metrics_json_str, existing[0]
@@ -784,7 +780,7 @@ async def process_single_cto_item(item, target_channel, workflow_id, test_mode):
                     if existing:
                         cursor.execute("""
                             UPDATE wallet_payments
-                            SET token_name=?, platform=?, market_cap=?, age=?, migration_age=?, perf_5m=?, perf_1h=?, perf_6h=?, perf_24h=?, liquidity_usd=?, volume_5m=?, volume_1h=?, volume_6h=?, volume_24h=?, dex_url=?, migration_status=?, status=?, reason=?, formatted_message=?, metrics_data=?
+                            SET token_name=?, platform=?, market_cap=CASE WHEN market_cap IS NULL OR TRIM(market_cap) = '' OR UPPER(TRIM(market_cap)) = 'UNKNOWN' THEN ? ELSE market_cap END, age=?, migration_age=?, perf_5m=?, perf_1h=?, perf_6h=?, perf_24h=?, liquidity_usd=?, volume_5m=?, volume_1h=?, volume_6h=?, volume_24h=?, dex_url=?, migration_status=?, status=?, reason=?, formatted_message=?, metrics_data=?
                             WHERE id=?
                         """, (
                             project_name, chain_id, mc_str, age_creation_str, age_migration_str, perf_5m, perf_1h, perf_6h, perf_24h, liquidity_usd, volume_5m, volume_1h, volume_6h, volume_24h, dex_url, migration_status_formatted, db_status, token_info.get("reason"), send_text, metrics_json_str, existing[0]
@@ -807,6 +803,17 @@ async def process_single_cto_item(item, target_channel, workflow_id, test_mode):
                         ))
 
                 conn.commit()
+
+                # Re-processing keeps the original entry market cap (see the upserts
+                # above); send that kept value to Supabase too, or the next sync would
+                # bring the newer one back.
+                if sig:
+                    kept_row = cursor.execute("SELECT market_cap FROM wallet_payments WHERE signature=?", (sig,)).fetchone()
+                else:
+                    kept_id = existing[0] if existing else cursor.lastrowid
+                    kept_row = cursor.execute("SELECT market_cap FROM wallet_payments WHERE id=?", (kept_id,)).fetchone()
+                if kept_row and kept_row[0]:
+                    enrichment_payload['market_cap'] = kept_row[0]
 
                 if supabase_client:
                     sp_wallet_payload = dict(enrichment_payload)

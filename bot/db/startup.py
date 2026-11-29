@@ -9,11 +9,11 @@ def init_db():
         conn = get_db()
         _init_db_schema(conn)
 
-    # Immediately hydrate the in-memory query index from Supabase on startup (zero local disk DB)
+    # Rebuild the on-disk query cache from Supabase on startup (Supabase is the source of truth)
     if supabase_client:
         try:
             sync_from_supabase()
             hydrate_wallet_payments_indicators()
-            print("[SUPABASE] Hydrated in-memory index directly from Supabase.", flush=True)
+            print("[SUPABASE] Hydrated local query cache from Supabase.", flush=True)
         except Exception as e:
             print(f"[SUPABASE] Startup hydration notice: {e}", flush=True)

@@ -87,7 +87,17 @@ def get_token_metadata(mint):
             data = r.json()
             pairs = data.get("pairs")
             if pairs and isinstance(pairs, list) and len(pairs) > 0:
-                base_token = pairs[0].get("baseToken", {})
+                # The mint can be either side of a pair; read the side that matches
+                # it, not pairs[0]'s base token (which may be another token).
+                base_token = {}
+                for p in pairs:
+                    for side in ("baseToken", "quoteToken"):
+                        t = (p or {}).get(side) or {}
+                        if str(t.get("address") or "").lower() == str(mint).lower():
+                            base_token = t
+                            break
+                    if base_token:
+                        break
                 symbol = base_token.get("symbol", "")
                 name = base_token.get("name", "")
                 if symbol:

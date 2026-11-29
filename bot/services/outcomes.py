@@ -19,22 +19,80 @@ from bot.services.token_indicators import (
     synthesize_token_indicators,
 )
 
+def _num_or_none(value):
+    if value is None or str(value).strip() == '':
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _fails_range(value, tmin, tmax):
+    """Same semantics as the live rules: a missing value fails any bound that is set,
+    and 0 is a real value (it never falls back to another field)."""
+    if tmin is None and tmax is None:
+        return False
+    if value is None:
+        return True
+    return (tmin is not None and value < tmin) or (tmax is not None and value > tmax)
+
+
+# The Outcomes Lab filter uses "profile"/"ad"; workflow rules use "dex_profile"/"dex_ad".
+_CATEGORY_ALIASES = {'profile': 'dex_profile', 'ad': 'dex_ad'}
+
+
+def _token_category(token):
+    """The signal category the live engine would see (boost/cto/dex_profile/dex_ad, or '')."""
+    msg = str(token.get('formatted_message') or '')
+    m = re.search(r'Category:\s*(BOOST|CTO|DEX PROFILE|DEX AD)\b', msg, re.IGNORECASE)
+    if m:
+        return m.group(1).lower().replace(' ', '_')
+    # Older rows without a Category line: the order type is stored as "<Order Type> (STATUS)".
+    order = str(token.get('migration_status') or '').lower()
+    if order.startswith('community takeover'):
+        return 'cto'
+    if order.startswith('token boost'):
+        return 'boost'
+    if order.startswith('token profile'):
+        return 'dex_profile'
+    if order.startswith('token ad'):
+        return 'dex_ad'
+    return ''
+
+
+def _message_dex_payment(msg):
+    """USD amount from the "DEX Payment: $12.34 USD" line, exactly as the live rule reads it."""
+    m = re.search(r'DEX Payment:\s*\$?([\d,]+(?:\.\d+)?)\s*(?:USD)?', str(msg or ''), re.IGNORECASE)
+    return float(m.group(1).replace(',', '')) if m else None
+
+
 def token_matches_workflow_rules(token, rules):
-    """Check whether a candidate token dict satisfies all rules of a workflow."""
+    """Check whether a candidate token dict satisfies all rules of a workflow.
+
+    Mirrors the live rule engine (bot/engine/rules.py) so a strategy behaves the same
+    in the Lab as when it runs live."""
     if not rules:
         return True
 
     name = str(token.get('name') or token.get('token_name') or '').strip()
-    mc = float(parse_mc_usd(token.get('market_cap')) or parse_mc_usd(token.get('entry_mc')) or 0.0)
+    mc = parse_mc_usd(token.get('market_cap'))
+    if mc is None:
+        mc = parse_mc_usd(token.get('entry_mc'))
     age_m = parse_creation_age_minutes(token.get('age'), token.get('formatted_message'))
     if age_m is None:
         age_m = parse_age_minutes(token.get('age'))
     mig_age_m = parse_migration_age_minutes(token.get('migration_age'), token.get('formatted_message'))
-    liq = float(token.get('liquidity_usd') or 0.0)
+    liq = _num_or_none(token.get('liquidity_usd'))
+    source_system = str(token.get('source_system') or 'validated').lower().strip()
 
     ca_str = str(token.get('ca') or token.get('token_address') or '').strip().lower()
+    # Include filter: pump.fun-origin tokens count as "pumpfun" (same as the live rule).
     plat_str = f"{token.get('platform', '')} {token.get('dex_url', '')} {token.get('formatted_message', '')} {'pumpfun' if ca_str.endswith('pump') else ''}".lower()
     plat = plat_str
+    # Exclude filter: only what the message says, like the live rule (so excluding
+    # "pump.fun" drops tokens still on pump.fun, not every token that started there).
+    plat_msg = f"{token.get('platform', '')} {token.get('dex_url', '')} {token.get('formatted_message', '')}".lower()
 
     migrated_status = str(token.get('migration_status') or '').strip().lower()
     raw_msg_lower = str(token.get('formatted_message') or '').lower()
@@ -47,9 +105,6 @@ def token_matches_workflow_rules(token, rules):
     else:
         is_migrated = ('migrated' in migrated_status and 'not' not in migrated_status and 'un' not in migrated_status)
 
-    sig_type = str(token.get('signal_type') or token.get('category') or token.get('reason') or '').lower()
-    cat = 'boost' if 'boost' in sig_type else ('cto' if ('takeover' in sig_type or 'cto' in sig_type) else ('paid' if 'paid' in sig_type else 'dex'))
-
     for r in rules:
         rtype = r.get('rule_type')
         tmin = float(r['time_min']) if r.get('time_min') not in (None, '') else None
@@ -58,43 +113,27 @@ def token_matches_workflow_rules(token, rules):
         rtext = r.get('replace_text')
 
         if rtype == 'market_cap':
-            if tmin is not None and mc < tmin:
-                return False
-            if tmax is not None and mc > tmax:
+            if _fails_range(mc, tmin, tmax):
                 return False
 
         elif rtype == 'token_age':
             age_kind = (stext or 'creation').lower().strip()
             eval_age = mig_age_m if age_kind == 'migration' else age_m
-            if eval_age is None:
-                if tmin is not None and tmin > 0:
-                    return False
-            else:
-                if tmin is not None and eval_age < tmin:
-                    return False
-                if tmax is not None and eval_age > tmax:
-                    return False
+            if _fails_range(eval_age, tmin, tmax):
+                return False
 
         elif rtype == 'liquidity':
-            if tmin is not None and liq < tmin:
-                return False
-            if tmax is not None and liq > tmax:
+            if _fails_range(liq, tmin, tmax):
                 return False
 
         elif rtype == 'volume':
             v_tf = (stext or '24h').lower().replace('hr', 'h')
-            vol = float(token.get(f'volume_{v_tf}') or token.get('volume_24h') or 0.0)
-            if tmin is not None and vol < tmin:
-                return False
-            if tmax is not None and vol > tmax:
+            if _fails_range(_num_or_none(token.get(f'volume_{v_tf}')), tmin, tmax):
                 return False
 
         elif rtype == 'performance':
             p_tf = (stext or '5m').lower().replace('hr', 'h')
-            perf = float(token.get(f'perf_{p_tf}') or token.get('perf_5m') or 0.0)
-            if tmin is not None and perf < tmin:
-                return False
-            if tmax is not None and perf > tmax:
+            if _fails_range(_num_or_none(token.get(f'perf_{p_tf}')), tmin, tmax):
                 return False
 
         elif rtype == 'migrated':
@@ -115,31 +154,21 @@ def token_matches_workflow_rules(token, rules):
         elif rtype == 'exclude_platform':
             ex = str(stext or '').lower().strip()
             if ex and ex not in ('all', 'any'):
-                clean_plat = re.sub(r'[^a-z0-9]', '', plat)
+                clean_plat = re.sub(r'[^a-z0-9]', '', plat_msg)
                 clean_ex = re.sub(r'[^a-z0-9]', '', ex)
                 if clean_ex in clean_plat:
                     return False
 
         elif rtype == 'category':
             req_cat = str(stext or '').lower().strip()
+            req_cat = _CATEGORY_ALIASES.get(req_cat, req_cat)
             if req_cat and req_cat not in ('all', 'any'):
-                cat_corpus = f"{cat} {token.get('signal_type', '')} {token.get('migration_status', '')} {token.get('reason', '')} {token.get('formatted_message', '')} {token.get('tracked_address', '')} {token.get('source_system', '')}".lower()
                 if req_cat in ('dex_paid', 'paid'):
-                    if 'paid' not in cat_corpus and 'dex' not in cat_corpus:
+                    if source_system != 'paid':
                         return False
-                elif req_cat == 'cto':
-                    if 'cto' not in cat_corpus and 'takeover' not in cat_corpus:
-                        return False
-                elif req_cat == 'boost':
-                    if 'boost' not in cat_corpus:
-                        return False
-                elif req_cat == 'profile':
-                    if 'profile' not in cat_corpus:
-                        return False
-                elif req_cat == 'ad':
-                    if 'ad' not in cat_corpus and 'campaign' not in cat_corpus:
-                        return False
-                elif req_cat not in cat_corpus:
+                elif _token_category(token) != req_cat:
+                    # Exact category, like the live rule; never a substring of the
+                    # whole message ("Boosts:" or "DEX Payment" appear on most rows).
                     return False
 
         elif rtype == 'token_name':
@@ -169,28 +198,21 @@ def token_matches_workflow_rules(token, rules):
 
         elif rtype == 'signal_type':
             req_sig = str(stext or 'both').lower().strip()
-            src_sys = str(token.get('source_system') or 'validated').lower().strip()
+            src_sys = source_system
             if req_sig in ('dex_paid', 'paid') and src_sys != 'paid':
                 return False
             if req_sig == 'validated' and src_sys == 'paid':
                 return False
 
         elif rtype == 'dex_payment':
-            if token.get('source_system') == 'paid':
-                amt = float(token.get('amount') or 0.0)
-                usd_amt = (amt * 180.0) if (amt > 0 and amt < 25.0) else amt
-                if tmin is not None and usd_amt < tmin:
+            # Read the USD amount from the message like the live rule (no hardcoded
+            # SOL price). The rule's text is only a display label live, not a filter.
+            usd_amt = _message_dex_payment(token.get('formatted_message'))
+            if usd_amt is None:
+                if tmin is not None and tmin > 0:
                     return False
-                if tmax is not None and usd_amt > tmax:
-                    return False
-                if stext and str(stext).strip():
-                    corpus = f"{token.get('signal_type', '')} {token.get('reason', '')} {token.get('tracked_address', '')} {token.get('formatted_message', '')}".lower()
-                    stext_clean = str(stext).lower().strip()
-                    if stext_clean not in corpus:
-                        s_norm = re.sub(r'[\s_]+', '', stext_clean)
-                        c_norm = re.sub(r'[\s_]+', '', corpus)
-                        if s_norm not in c_norm:
-                            return False
+            elif _fails_range(usd_amt, tmin, tmax):
+                return False
 
         elif rtype == 'indicator':
             # Akoueflow indicator filter
@@ -288,6 +310,7 @@ def get_historical_candidate_tokens(system='validated', timeframe='day', date_fr
                         'event_ts': row[32], 'metrics_data': row[33] if len(row) > 33 else None,
                         'source_system': 'validated'
                     }
+                    d['source_system'] = 'validated'
                     candidate_tokens.append(d)
             except Exception as e:
                 debug_log(f"[WF PERF] Error querying dex_validated: {e}")
@@ -337,6 +360,7 @@ def get_historical_candidate_tokens(system='validated', timeframe='day', date_fr
                         'tracked_address': row[36], 'metrics_data': row[37] if len(row) > 37 else None,
                         'source_system': 'paid'
                     }
+                    d['source_system'] = 'paid'
                     if d.get('liquidity_usd') is None or d.get('volume_24h') is None:
                         msg = str(d.get('formatted_message') or '')
                         if d.get('liquidity_usd') is None:

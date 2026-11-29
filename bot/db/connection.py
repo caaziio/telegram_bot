@@ -4,7 +4,7 @@ import sqlite3
 import os
 import threading
 
-from bot.config import SUPABASE_KEY, SUPABASE_URL
+from bot.config import PERSISTENT_DATA_DIR, SUPABASE_KEY, SUPABASE_URL
 
 supabase_client = None
 if SUPABASE_URL and SUPABASE_KEY:
@@ -276,6 +276,16 @@ def _init_db_schema(conn):
         except Exception:
             pass
 
+    # cloud_id holds the Supabase row id. Local rows keep their own SQLite id, so
+    # the two id sequences can never collide during the periodic sync.
+    for table in ('dex_validated', 'wallet_payments'):
+        try:
+            cursor.execute(f'ALTER TABLE {table} ADD COLUMN cloud_id INTEGER')
+        except Exception:
+            pass
+        cursor.execute(f'CREATE UNIQUE INDEX IF NOT EXISTS idx_{table}_cloud_id ON {table}(cloud_id)')
+    cursor.execute('CREATE INDEX IF NOT EXISTS idx_wallet_payments_ca ON wallet_payments(ca)')
+
     # Add ON DELETE CASCADE support
     cursor.execute('PRAGMA foreign_keys = ON;')
 
@@ -305,19 +315,48 @@ def _init_db_schema(conn):
     conn.commit()
 
 
+def _cache_db_path():
+    """Disk location of the local query cache. Supabase stays the source of truth."""
+    explicit = (os.environ.get("CACHE_DB_PATH") or "").strip()
+    if explicit:
+        return explicit
+    return os.path.join(PERSISTENT_DATA_DIR or os.getcwd(), "cache_index.db")
+
+
+def _reset_cache_file(path):
+    # The cache is rebuilt from Supabase on every start, exactly like the old
+    # in-memory index, so stale or cloud-deleted rows never survive a restart.
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        try:
+            os.remove(path + suffix)
+        except FileNotFoundError:
+            pass
+
+
 def get_db():
-    """Return an in-memory query index hydrated directly from Supabase (no local SQLite file on disk)."""
+    """Return the local SQLite query cache, hydrated from Supabase.
+
+    It lives in a file on disk instead of ``:memory:`` so the tables do not count
+    against the bot's RAM; the OS page cache keeps the hot pages and can drop them
+    under memory pressure. Losing the file is harmless: it is rebuilt on startup.
+    """
     global global_conn
     with db_lock:
         if global_conn is not None:
             return global_conn
 
-        global_conn = sqlite3.connect(":memory:", timeout=30, check_same_thread=False)
+        path = _cache_db_path()
+        _reset_cache_file(path)
+        global_conn = sqlite3.connect(path, timeout=30, check_same_thread=False)
+        print(f"[CACHE DB] Using on-disk query cache at {path}", flush=True)
         try:
+            global_conn.execute("PRAGMA journal_mode = WAL;")
+            # A crash only loses a cache that is rebuilt from Supabase anyway.
             global_conn.execute("PRAGMA synchronous = OFF;")
-            global_conn.execute("PRAGMA temp_store = MEMORY;")
+            # Cap SQLite's own page cache (~32 MB) so RAM stays flat as tables grow.
+            global_conn.execute("PRAGMA cache_size = -32000;")
         except Exception as e:
-            print(f"[MEMORY INDEX] Warning setting pragmas: {e}", flush=True)
+            print(f"[CACHE DB] Warning setting pragmas: {e}", flush=True)
 
         global_conn.row_factory = custom_row_factory
         _init_db_schema(global_conn)
