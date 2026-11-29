@@ -285,27 +285,143 @@ async def check_token_migration(ca, pairs):
 
     return is_migrated, migration_detail, current_location
 
+_B58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'
+_ED25519_P = 2**255 - 19
+_ED25519_D = (-121665 * pow(121666, _ED25519_P - 2, _ED25519_P)) % _ED25519_P
+
+
+def _b58decode_32(addr):
+    num = 0
+    for ch in str(addr or ''):
+        idx = _B58_ALPHABET.find(ch)
+        if idx < 0:
+            return None
+        num = num * 58 + idx
+    try:
+        raw = num.to_bytes(32, 'big')
+    except OverflowError:
+        return None
+    return raw
+
+
+def is_program_owned_address(addr):
+    """True if ``addr`` is off the ed25519 curve, i.e. a program-derived address.
+
+    Wallets are on-curve keys. Liquidity pools, pump.fun bonding curves, lockers and
+    vault authorities are PDAs, so a token account whose owner is off-curve is pool
+    or program supply, not a holder.
+    """
+    raw = _b58decode_32(addr)
+    if raw is None:
+        return False
+    y = int.from_bytes(raw, 'little') & ((1 << 255) - 1)
+    if y >= _ED25519_P:
+        return True
+    p = _ED25519_P
+    y2 = y * y % p
+    x2 = (y2 - 1) * pow((_ED25519_D * y2 + 1) % p, p - 2, p) % p
+    if x2 == 0:
+        return bool(raw[31] & 0x80)
+    return pow(x2, (p - 1) // 2, p) != 1
+
+
+def _top10_from_holders(holders):
+    """Sum the 10 largest holder percentages, skipping pool/program-owned accounts.
+
+    ``holders`` is a list of ``(owner, pct)`` sorted largest first.
+    """
+    kept = [pct for owner, pct in holders if owner and not is_program_owned_address(owner)]
+    if not kept:
+        return None
+    return round(sum(kept[:10]), 2)
+
+
+_concentration_cache = {}
+
+
+def fetch_top10_concentration_onchain(ca):
+    """Top 10 non-LP holder concentration (% of supply) from Solana RPC via Helius.
+
+    Uses getTokenSupply + getTokenLargestAccounts (top 20 token accounts), then reads
+    each account's owner and drops the ones owned by a PDA (pools, bonding curve,
+    lockers). Returns None if the RPC calls fail.
+    """
+    if not ca:
+        return None
+    cached = _concentration_cache.get(ca)
+    if cached and (time.time() - cached[0] < 300):
+        return cached[1]
+    url = "https://mainnet.helius-rpc.com/?api-key={key}"
+
+    def rpc(method, params):
+        for attempt in range(2):
+            try:
+                r = helius_request_with_failover("POST", url, json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params}, timeout=8)
+                if r is not None and r.status_code == 200:
+                    result = (r.json() or {}).get('result')
+                    if result is not None:
+                        return result
+            except ValueError:
+                pass
+            if attempt == 0:
+                time.sleep(0.5)
+        return None
+
+    try:
+        supply_res = rpc("getTokenSupply", [ca])
+        largest_res = rpc("getTokenLargestAccounts", [ca])
+        supply = float(((supply_res or {}).get('value') or {}).get('uiAmountString') or 0)
+        accounts = (largest_res or {}).get('value') or []
+        if supply <= 0 or not accounts:
+            return None
+        addrs = [a['address'] for a in accounts if a.get('address')]
+        info_res = rpc("getMultipleAccounts", [addrs, {"encoding": "jsonParsed"}])
+        infos = (info_res or {}).get('value') or []
+        if len(infos) != len(addrs):
+            return None
+        holders = []
+        for acc, info in zip(accounts, infos):
+            owner = ((((info or {}).get('data') or {}).get('parsed') or {}).get('info') or {}).get('owner')
+            amount = float(acc.get('uiAmountString') or 0)
+            if amount > 0:
+                holders.append((owner, amount / supply * 100.0))
+        holders.sort(key=lambda h: h[1], reverse=True)
+        top10 = _top10_from_holders(holders)
+    except Exception as e:
+        debug_log(f"[CONCENTRATION] On-chain top 10 failed for {ca}: {e}")
+        return None
+    if top10 is not None:
+        _concentration_cache[ca] = (time.time(), top10)
+    return top10
+
+
 _rugcheck_cache = {}
 
 def fetch_token_rugcheck_sync(ca):
-    """Fetch live top 10 non-LP holder concentration & creator security metrics from RugCheck API."""
+    """Fetch top 10 non-LP holder concentration & creator security metrics from RugCheck.
+
+    The concentration comes from on-chain balances first: RugCheck often times out
+    or answers 400 "unable to generate report" for new tokens, and its topHolders
+    list includes pool accounts (skipped here) and can leave out real holders.
+    """
     if not ca:
         return {}
     cached = _rugcheck_cache.get(ca)
-    if cached and (time.time() - cached[0] < 600):
+    # Full RugCheck reports are kept 10 min; failures (maybe with an on-chain
+    # concentration) are retried after 1 min.
+    if cached and (time.time() - cached[0] < (600 if 'creator_wallet_history' in cached[1] else 60)):
         return cached[1]
+    res = {}
     try:
         headers = {'User-Agent': 'Mozilla/5.0'}
-        r = requests.get(f"https://api.rugcheck.xyz/v1/tokens/{ca}/report", headers=headers, timeout=6)
+        r = requests.get(f"https://api.rugcheck.xyz/v1/tokens/{ca}/report", headers=headers, timeout=(4, 8))
         if r.status_code == 200:
             d = r.json()
-            holders = d.get('topHolders') or []
-            top10 = sum(float(h.get('pct') or 0.0) for h in holders[:10])
-            creator = d.get('creator')
+            holders = [(h.get('owner'), float(h.get('pct') or 0.0)) for h in (d.get('topHolders') or [])]
             c_tokens = d.get('creatorTokens') or []
             res = {
-                'top10_concentration_pct': round(top10, 2) if holders else None,
-                'creator_wallet': creator,
+                'top10_concentration_pct': _top10_from_holders(holders),
+                'creator_wallet': d.get('creator'),
                 'creator_wallet_history': {
                     'total_created': len(c_tokens),
                     'rugged': d.get('rugged', False),
@@ -314,12 +430,15 @@ def fetch_token_rugcheck_sync(ca):
                 'freeze_authority': d.get('freezeAuthority'),
                 'mint_authority': d.get('mintAuthority')
             }
-            _rugcheck_cache[ca] = (time.time(), res)
-            return res
     except Exception:
         pass
-    _rugcheck_cache[ca] = (time.time(), {})
-    return {}
+    # On-chain balances are the primary source (RugCheck's list can skip holders);
+    # RugCheck's own figure is kept only when the RPC calls fail.
+    top10 = fetch_top10_concentration_onchain(ca)
+    if top10 is not None:
+        res['top10_concentration_pct'] = top10
+    _rugcheck_cache[ca] = (time.time(), res)
+    return res
 
 async def enrich_dex_validated_token(ca, pairs, helius_api_key=None):
     """

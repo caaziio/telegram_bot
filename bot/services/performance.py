@@ -790,7 +790,16 @@ async def scan_post_signal_performance_batch(max_rows_per_table=60):
                         m_existing = None
                 has_dummy_top10 = isinstance(m_existing, dict) and m_existing.get('top10_concentration_pct') in (25.0, 25)
 
-                if not item.get('metrics_data') or has_dummy_top10:
+                if isinstance(m_existing, dict) and not has_dummy_top10 and m_existing.get('top10_concentration_pct') is None:
+                    # Saved while RugCheck was failing: fill in just the concentration.
+                    rc_res = fetch_token_rugcheck_sync(ca)
+                    hc = (rc_res or {}).get('top10_concentration_pct')
+                    if hc is not None:
+                        m_existing['top10_concentration_pct'] = hc
+                        if isinstance(m_existing.get('indicators'), dict):
+                            m_existing['indicators']['holder_concentration'] = hc
+                        payload['metrics_data'] = m_existing
+                elif not item.get('metrics_data') or has_dummy_top10:
                     rc_res = fetch_token_rugcheck_sync(ca)
                     syn = synthesize_token_indicators({
                         'ca': ca,
